@@ -64,11 +64,26 @@ fn run_key_action(a: KeyAction, code: i32) {
         KeyAction::NudgeStartForward => s.nudge_start(1),
         KeyAction::NudgeEndBack => s.nudge_end(-1),
         KeyAction::NudgeEndForward => s.nudge_end(1),
+        KeyAction::Seek(amount) => s.seek_by(amount),
+        KeyAction::Extend(amount) => s.extend_by(amount),
+        KeyAction::SelectToStart => s.select_to(false),
+        KeyAction::SelectToEnd => s.select_to(true),
+        KeyAction::HalveSelection => s.scale_selection(false),
+        KeyAction::DoubleSelection => s.scale_selection(true),
+        KeyAction::ShiftSelectionBack => s.shift_selection(false),
+        KeyAction::ShiftSelectionForward => s.shift_selection(true),
+        KeyAction::ToggleSelection => s.toggle_selection(),
+        KeyAction::CursorOtherEnd => s.cursor_other_end(),
+        KeyAction::SpeedUp => s.change_speed(true),
+        KeyAction::SpeedDown => s.change_speed(false),
+        KeyAction::PlayPreroll => s.play(PlayMode::PrerollToCursor),
     });
 }
 
 /// Ends a hold-to-scan started by this key, if any.
 pub fn key_up(code: i32) {
+    // Same normalisation as key-down, so a number-pad scan key releases.
+    let code = crate::keymap::normalize_key(code);
     with(|s| s.scan_end(code));
 }
 
@@ -104,9 +119,7 @@ pub fn command(id: i32) {
         ids::PASTE => {
             with(|s| s.paste(false));
         }
-        ids::MIX_PASTE => {
-            with(|s| s.paste(true));
-        }
+        ids::MIX_PASTE => dialogs::mix(),
         ids::DELETE => {
             with(|s| s.delete());
         }
@@ -154,6 +167,8 @@ pub fn command(id: i32) {
         }
         ids::SETTINGS => crate::settings::show(),
         ids::KEYMAP => crate::keymap_dialog::show(),
+        ids::REPEAT_EFFECT => effect_dialog::repeat_last(),
+        ids::REOPEN_EFFECT => effect_dialog::reopen_last(),
         ids::TEXT_TO_SPEECH => crate::tts::run(),
         ids::GENERATOR_BASE..=ids::GENERATOR_LAST => {
             if let Some(g) = fastedit_dsp::generators().get((id - ids::GENERATOR_BASE) as usize) {

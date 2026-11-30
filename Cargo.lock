@@ -514,6 +514,7 @@ dependencies = [
 name = "fastedit-dsp"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "fastedit-core",
 ]
 

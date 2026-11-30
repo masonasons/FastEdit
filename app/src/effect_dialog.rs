@@ -2,7 +2,7 @@
 //! preview: F4 loops the selection through the effect, F8 stops. Parameter
 //! changes are sent to the audio thread as they happen.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -20,7 +20,49 @@ thread_local! {
     static LAST: RefCell<HashMap<&'static str, Vec<f32>>> = RefCell::new(HashMap::new());
     /// Last generator length (seconds), shared by all generators.
     static GEN_SECONDS: std::cell::Cell<f64> = const { std::cell::Cell::new(2.0) };
+    /// The last effect applied, with its settings (Repeat / Reopen Last Effect).
+    static LAST_APPLIED: RefCell<Option<(&'static dyn Effect, Vec<f32>)>> = const { RefCell::new(None) };
 }
+
+/// Edit > Repeat Last Effect (Ctrl+R): apply the last effect again with the
+/// same settings to the selection (or whole sound), without its dialog.
+pub fn repeat_last() {
+    let Some((effect, values)) = LAST_APPLIED.with(|l| l.borrow().clone()) else {
+        with(|s| s.say("No effect to repeat yet"));
+        return;
+    };
+    let Some(Some((audio, range))) = with(|s| {
+        if !s.need_doc() {
+            return None;
+        }
+        s.stop_for_edit();
+        let d = s.doc.as_ref().unwrap();
+        Some((d.audio().clone(), d.target_range()))
+    }) else {
+        return;
+    };
+    if range.is_empty() {
+        with(|s| s.say("Nothing to process"));
+        return;
+    }
+    apply(effect, &values, &audio, range);
+}
+
+/// Reopen Last Effect (Ctrl+Shift+R): the last effect's dialog, with its
+/// last settings.
+pub fn reopen_last() {
+    match LAST_APPLIED.with(|l| l.borrow().as_ref().map(|(e, _)| *e)) {
+        Some(effect) => run(effect),
+        None => {
+            with(|s| s.say("No effect used yet"));
+        }
+    }
+}
+
+/// How much of the selection a whole-selection effect's preview renders.
+const OFFLINE_PREVIEW_SECS: f64 = 20.0;
+/// Wait this long after a setting changes before re-rendering that preview.
+const OFFLINE_RERENDER_MS: u64 = 350;
 
 /// What the dialog works on.
 enum Target<'a> {
@@ -56,6 +98,13 @@ impl Control {
                     0.0
                 }
             }
+        }
+    }
+    fn show(&self, on: bool) {
+        match self {
+            Control::Number(s) => s.text.show(on),
+            Control::Choice(c) => c.show(on),
+            Control::Toggle(c) => c.show(on),
         }
     }
     fn set(&self, v: f32) {
@@ -120,7 +169,8 @@ pub fn run_generator(g: &'static dyn Effect) {
     crate::generate::place(&name, audio, choice.placement);
 }
 
-fn apply(effect: &dyn Effect, values: &[f32], audio: &Audio, range: Range<usize>) {
+fn apply(effect: &'static dyn Effect, values: &[f32], audio: &Audio, range: Range<usize>) {
+    LAST_APPLIED.with(|l| *l.borrow_mut() = Some((effect, values.to_vec())));
     let name = effect.plain_name();
     let rendered = {
         let _busy = BusyCursor::new(None);
@@ -157,6 +207,7 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
         let current = matching_preset(presets, &initial).map_or(0, |i| i + 1);
         form.choice("Preset", &names, current)
     });
+    let mut labels: Vec<Option<StaticText>> = Vec::new();
     let controls: Vec<Control> = specs
         .iter()
         .zip(&initial)
@@ -176,6 +227,7 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
                 ParamKind::Toggle => Control::Toggle(form.checkbox(&label, v >= 0.5)),
             }
         })
+        .inspect(|_| labels.push(form.last_label()))
         .collect();
 
     // Generators: how long, and where the result goes.
@@ -191,20 +243,81 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
         _ => None,
     };
 
-    let previewable = effect.render() != Render::Offline;
-    let mut extra = Vec::new();
+    let previewable = true;
     let preview_btn = Button::builder(&form.dlg).with_label("&Preview (F4)").build();
     let stop_btn = Button::builder(&form.dlg).with_label("S&top (F8)").build();
     let reset_btn = Button::builder(&form.dlg).with_label("&Reset").build();
-    if previewable {
-        extra.push(preview_btn);
-        extra.push(stop_btn);
-    } else {
-        preview_btn.hide();
-        stop_btn.hide();
-    }
-    extra.push(reset_btn);
-    form.finish_layout(&extra);
+    form.finish_layout(&[preview_btn, stop_btn, reset_btn]);
+
+    // Show only the controls that apply to the current values (e.g. Time's
+    // Semitones only in Rate mode). Hidden controls are skipped by Tab.
+    let shown: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(vec![true; specs.len()]));
+    let apply_visibility = {
+        let (controls, labels, shown) = (controls.clone(), labels.clone(), shown.clone());
+        let form_dlg = form.dlg;
+        move |vals: &[f32]| {
+            let mut changed = false;
+            let mut shown = shown.borrow_mut();
+            for (i, spec) in specs.iter().enumerate() {
+                let Some(f) = spec.visible else { continue };
+                let on = f(vals);
+                if shown[i] != on {
+                    shown[i] = on;
+                    changed = true;
+                    controls[i].show(on);
+                    if let Some(l) = &labels[i] {
+                        l.show(on);
+                    }
+                }
+            }
+            if changed {
+                form_dlg.layout();
+            }
+        }
+    };
+    apply_visibility(&initial);
+
+    // Whole-selection effects (Time, Pitch, Reverse) can't run live: preview
+    // renders the start of the selection and plays that, and re-renders a
+    // moment after a setting changes.
+    let offline_src: Option<(Audio, Range<usize>)> = match &target {
+        Target::Effect { audio, range } if effect.render() == Render::Offline => {
+            let max = (OFFLINE_PREVIEW_SECS * audio.rate() as f64) as usize;
+            Some(((*audio).clone(), range.start..range.end.min(range.start + max)))
+        }
+        _ => None,
+    };
+    let offline_preview: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let offline_rendered: Rc<RefCell<Option<Vec<f32>>>> = Rc::new(RefCell::new(None));
+    let offline_changed_at: Rc<Cell<Option<std::time::Instant>>> = Rc::new(Cell::new(None));
+    // Render `vals` and play from `frac` of the way through the preview.
+    let play_offline = {
+        let (offline_src, offline_rendered, offline_preview) =
+            (offline_src.clone(), offline_rendered.clone(), offline_preview.clone());
+        move |vals: &[f32], frac: f64| {
+            let Some((src, clip)) = &offline_src else { return };
+            let rendered = {
+                let _busy = BusyCursor::new(None);
+                fastedit_dsp::apply(effect, vals, src, clip.clone())
+            };
+            *offline_rendered.borrow_mut() = Some(vals.to_vec());
+            offline_preview.set(true);
+            let len = rendered.audio.len();
+            if len == 0 {
+                return;
+            }
+            let from = ((frac.clamp(0.0, 1.0) * len as f64) as usize).min(len - 1);
+            with(|s| match s.engine.as_mut() {
+                Some(en) => {
+                    en.stop();
+                    en.set_processor(None);
+                    en.set_source(std::sync::Arc::new(rendered.audio));
+                    en.play(from, 0..len, true);
+                }
+                None => s.say("No audio output device"),
+            });
+        }
+    };
 
     let read = {
         let controls = controls.clone();
@@ -220,12 +333,17 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
 
     let start_preview = {
         let (read, sent, effect_ctx, length) = (read.clone(), sent.clone(), effect_ctx.clone(), length.clone());
+        let (play_offline, offline) = (play_offline.clone(), offline_src.is_some());
         move || {
             if !previewable {
                 return;
             }
             let vals = read();
             *sent.borrow_mut() = vals.clone();
+            if offline {
+                play_offline(&vals, 0.0);
+                return;
+            }
             // Generators: a silent source of the chosen length to write over.
             let gen_source = match (gen_format, &length) {
                 (Some((rate, channels)), Some(len)) => {
@@ -254,22 +372,29 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
             });
         }
     };
-    let stop_preview = || {
-        with(|s| {
-            if let Some(en) = s.engine.as_mut() {
-                en.stop();
-            }
-        });
+    let stop_preview = {
+        let offline_preview = offline_preview.clone();
+        move || {
+            offline_preview.set(false);
+            with(|s| {
+                if let Some(en) = s.engine.as_mut() {
+                    en.stop();
+                }
+            });
+        }
     };
 
     {
         let start = start_preview.clone();
         preview_btn.on_click(move |_| start());
     }
-    stop_btn.on_click(move |_| {
-        stop_preview();
-        with(|s| s.say("Stopped"));
-    });
+    {
+        let stop = stop_preview.clone();
+        stop_btn.on_click(move |_| {
+            stop();
+            with(|s| s.say("Stopped"));
+        });
+    }
     {
         let controls = controls.clone();
         reset_btn.on_click(move |_| {
@@ -326,9 +451,30 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
     let timer = Timer::new(&form.dlg);
     {
         let (read, sent, applied) = (read.clone(), sent.clone(), applied.clone());
+        let (offline_preview, offline_rendered, offline_changed_at, play_offline) =
+            (offline_preview.clone(), offline_rendered.clone(), offline_changed_at.clone(), play_offline.clone());
         timer.on_tick(move |_| {
             let vals = read();
+            // Offline preview: re-render once the values have settled.
+            if offline_preview.get() && offline_rendered.borrow().as_deref() != Some(vals.as_slice()) {
+                match offline_changed_at.get() {
+                    None => offline_changed_at.set(Some(std::time::Instant::now())),
+                    Some(t) if t.elapsed() >= std::time::Duration::from_millis(OFFLINE_RERENDER_MS) => {
+                        offline_changed_at.set(None);
+                        let frac = with(|s| {
+                            s.engine.as_ref().map_or(0.0, |en| {
+                                let len = en.source_len().max(1);
+                                en.position() as f64 / len as f64
+                            })
+                        })
+                        .unwrap_or(0.0);
+                        play_offline(&vals, frac);
+                    }
+                    Some(_) => {}
+                }
+            }
             if *sent.borrow() != vals {
+                apply_visibility(&vals);
                 // Editing a value by hand leaves the chosen preset: show Custom.
                 if let Some(pc) = preset_choice {
                     let edited = applied.borrow().as_ref().is_some_and(|a| *a != vals);
@@ -363,7 +509,7 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
         }
         // A generator preview swapped the engine's source; give it the
         // sound back.
-        if gen_format.is_some() {
+        if gen_format.is_some() || offline_src.is_some() {
             s.sync_engine();
         }
     });

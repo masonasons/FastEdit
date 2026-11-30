@@ -322,6 +322,11 @@ impl Engine {
         }
     }
 
+    /// Length in frames of the audio the engine is playing from.
+    pub fn source_len(&self) -> usize {
+        self.source.as_ref().map_or(0, |a| a.len())
+    }
+
     pub fn position(&self) -> usize {
         self.shared.pos.load(Ordering::Relaxed) as usize
     }

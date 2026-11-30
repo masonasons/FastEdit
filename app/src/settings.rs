@@ -126,6 +126,8 @@ pub struct Settings {
     pub speak_marker_nudge: bool,
     /// Say "Paused" when Space or F7 pauses playback.
     pub speak_on_pause: bool,
+    /// Say the new playback speed when varispeed changes it.
+    pub speak_speed: bool,
     pub time_format: TimeFormat,
     pub undo_limit: usize,
     pub save_format: SaveFormat,
@@ -147,6 +149,7 @@ impl Default for Settings {
             speak_on_stop: false,
             speak_marker_nudge: false,
             speak_on_pause: false,
+            speak_speed: false,
             time_format: TimeFormat::Clock,
             undo_limit: 200,
             save_format: SaveFormat::default(),
@@ -201,6 +204,7 @@ impl Settings {
                 "speak_on_stop" => s.speak_on_stop = v == "true",
                 "speak_marker_nudge" => s.speak_marker_nudge = v == "true",
                 "speak_on_pause" => s.speak_on_pause = v == "true",
+                "speak_speed" => s.speak_speed = v == "true",
                 "time_format" => {
                     if let Some(t) = TIME_FORMATS.iter().find(|t| t.1 == v) {
                         s.time_format = t.0;
@@ -229,7 +233,7 @@ impl Settings {
              play1 = {}\nplay2 = {}\nplay3 = {}\n\
              scan_speed = {}\nroll_seconds = {}\nstop_moves_cursor = {}\nspace_stops = {}\n\
              audio_host = {}\naudio_device = {}\nbuffer_ms = {}\n\
-             speech = {}\nspeech_backend = {}\nspeak_while_seeking = {}\nspeak_on_stop = {}\nspeak_marker_nudge = {}\nspeak_on_pause = {}\ntime_format = {tf}\n\
+             speech = {}\nspeech_backend = {}\nspeak_while_seeking = {}\nspeak_on_stop = {}\nspeak_marker_nudge = {}\nspeak_on_pause = {}\nspeak_speed = {}\ntime_format = {tf}\n\
              undo_limit = {}\nsave_format = {wf}\ndefault_zoom = {}\n",
             self.play[0].key(),
             self.play[1].key(),
@@ -247,6 +251,7 @@ impl Settings {
             self.speak_on_stop,
             self.speak_marker_nudge,
             self.speak_on_pause,
+            self.speak_speed,
             self.undo_limit,
             self.default_zoom,
         );
@@ -397,8 +402,9 @@ pub fn show() {
     let speak_seek = p.checkbox("Speak the position when moving with the arrow keys", cur.speak_while_seeking);
     let speak_stop = p.checkbox("Speak the position when stopping with Escape or F8", cur.speak_on_stop);
     let speak_nudge =
-        p.checkbox("Speak the marker time when moving markers with Shift and the arrow keys", cur.speak_marker_nudge);
+        p.checkbox("Speak marker times when moving markers or extending the selection by key", cur.speak_marker_nudge);
     let speak_pause = p.checkbox("Say \"Paused\" when pausing with Space or F7", cur.speak_on_pause);
+    let speak_speed = p.checkbox("Speak the playback speed when changing it (varispeed)", cur.speak_speed);
     let tf_labels = strings(TIME_FORMATS.iter().map(|t| t.2));
     let tf = p.choice(
         "Time format",
@@ -455,6 +461,7 @@ pub fn show() {
             speak_on_stop: speak_stop.is_checked(),
             speak_marker_nudge: speak_nudge.is_checked(),
             speak_on_pause: speak_pause.is_checked(),
+            speak_speed: speak_speed.is_checked(),
             time_format: TIME_FORMATS[sel(&tf)].0,
             undo_limit: undo.value().round().max(1.0) as usize,
             save_format: SaveFormat::ALL[sel(&save_fmt)],

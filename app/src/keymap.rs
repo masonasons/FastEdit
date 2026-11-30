@@ -66,6 +66,26 @@ const PUNCT: &[(char, &str)] = &[
     ('\\', "Backslash"),
 ];
 
+/// The number pad's navigation keys (Num Lock off) act as the ordinary
+/// ones, so its arrows, Home/End, Page Up/Down, Insert and Delete work in
+/// FastEdit; its 5 ("Begin" with Num Lock off) acts as Num5.
+pub fn normalize_key(code: i32) -> i32 {
+    match code {
+        WXK_NUMPAD_LEFT => WXK_LEFT,
+        WXK_NUMPAD_RIGHT => WXK_RIGHT,
+        WXK_NUMPAD_UP => WXK_UP,
+        WXK_NUMPAD_DOWN => WXK_DOWN,
+        WXK_NUMPAD_HOME => WXK_HOME,
+        WXK_NUMPAD_END => WXK_END,
+        WXK_NUMPAD_PAGEUP => WXK_PAGEUP,
+        WXK_NUMPAD_PAGEDOWN => WXK_PAGEDOWN,
+        WXK_NUMPAD_INSERT => WXK_INSERT,
+        WXK_NUMPAD_DELETE => WXK_DELETE,
+        WXK_NUMPAD_BEGIN => WXK_NUMPAD5,
+        other => other,
+    }
+}
+
 fn is_modifier(code: i32) -> bool {
     // (WXK_RAW_CONTROL equals WXK_CONTROL except on macOS.)
     [WXK_SHIFT, WXK_CONTROL, WXK_RAW_CONTROL, WXK_ALT, WXK_WINDOWS_LEFT, WXK_WINDOWS_RIGHT, WXK_MENU].contains(&code)
@@ -79,7 +99,7 @@ impl Combo {
 
     /// The combo for a key-down event; `None` for a bare modifier key.
     pub fn from_event(k: &KeyboardEvent) -> Option<Self> {
-        let code = k.get_key_code().unwrap_or(0);
+        let code = normalize_key(k.get_key_code().unwrap_or(0));
         if code == 0 || is_modifier(code) {
             return None;
         }
@@ -203,8 +223,32 @@ pub enum Action {
     Key(KeyAction),
 }
 
+/// How far a move or selection extension goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Amount {
+    /// Zoom steps (negative = back).
+    Steps(i32),
+    /// Samples (negative = back).
+    Samples(i32),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
+    /// Move the cursor (or playback) by an amount.
+    Seek(Amount),
+    /// Extend the selection from the cursor by an amount.
+    Extend(Amount),
+    SelectToStart,
+    SelectToEnd,
+    HalveSelection,
+    DoubleSelection,
+    ShiftSelectionBack,
+    ShiftSelectionForward,
+    ToggleSelection,
+    CursorOtherEnd,
+    SpeedUp,
+    SpeedDown,
+    PlayPreroll,
     PlaySel,
     PlayCursor,
     PlayAll,
@@ -260,6 +304,23 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
         ("mark_start", "Set start marker", "Edit", Menu(ids::MARK_START)),
         ("mark_end", "Set finish marker", "Edit", Menu(ids::MARK_END)),
         ("set_markers", "Set markers", "Edit", Menu(ids::SET_MARKERS)),
+        ("extend_back", "Extend selection back one step", "Selection", Key(Extend(Amount::Steps(-1)))),
+        ("extend_forward", "Extend selection forward one step", "Selection", Key(Extend(Amount::Steps(1)))),
+        ("extend_back_big", "Extend selection back ten steps", "Selection", Key(Extend(Amount::Steps(-10)))),
+        ("extend_forward_big", "Extend selection forward ten steps", "Selection", Key(Extend(Amount::Steps(10)))),
+        ("extend_back_far", "Extend selection back a hundred steps", "Selection", Key(Extend(Amount::Steps(-100)))),
+        ("extend_forward_far", "Extend selection forward a hundred steps", "Selection", Key(Extend(Amount::Steps(100)))),
+        ("extend_sample_back", "Extend selection back one sample", "Selection", Key(Extend(Amount::Samples(-1)))),
+        ("extend_sample_forward", "Extend selection forward one sample", "Selection", Key(Extend(Amount::Samples(1)))),
+        ("extend10_back", "Extend selection back ten samples", "Selection", Key(Extend(Amount::Samples(-10)))),
+        ("extend10_forward", "Extend selection forward ten samples", "Selection", Key(Extend(Amount::Samples(10)))),
+        ("select_to_start", "Select from the cursor to the start", "Selection", Key(SelectToStart)),
+        ("select_to_end", "Select from the cursor to the end", "Selection", Key(SelectToEnd)),
+        ("sel_halve", "Halve the selection", "Selection", Key(HalveSelection)),
+        ("sel_double", "Double the selection", "Selection", Key(DoubleSelection)),
+        ("sel_shift_back", "Move the selection back by its length", "Selection", Key(ShiftSelectionBack)),
+        ("sel_shift_forward", "Move the selection forward by its length", "Selection", Key(ShiftSelectionForward)),
+        ("select_toggle", "Clear or restore the selection", "Selection", Key(ToggleSelection)),
         ("insert_silence", "Insert silence", "Edit", Menu(ids::INSERT_SILENCE)),
         ("play1", "Play button 1 (set in Settings)", "Playback", Menu(ids::PLAY1)),
         ("play2", "Play button 2 (set in Settings)", "Playback", Menu(ids::PLAY2)),
@@ -275,13 +336,25 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
         ("scan_back", "Rewind (hold)", "Playback", Key(ScanBack)),
         ("scan_forward", "Fast forward (hold)", "Playback", Key(ScanForward)),
         ("normal_play", "Normal speed play", "Playback", Key(NormalPlay)),
+        ("play_preroll", "Play up to the cursor with pre-roll", "Playback", Key(PlayPreroll)),
+        ("speed_up", "Varispeed faster", "Playback", Key(SpeedUp)),
+        ("speed_down", "Varispeed slower", "Playback", Key(SpeedDown)),
         ("goto", "Go to time", "Navigation", Menu(ids::GOTO)),
         ("seek_back", "Move back one step", "Navigation", Key(SeekBack)),
         ("seek_forward", "Move forward one step", "Navigation", Key(SeekForward)),
+        ("seek_back_big", "Move back ten steps", "Navigation", Key(Seek(Amount::Steps(-10)))),
+        ("seek_forward_big", "Move forward ten steps", "Navigation", Key(Seek(Amount::Steps(10)))),
+        ("seek_back_far", "Move back a hundred steps", "Navigation", Key(Seek(Amount::Steps(-100)))),
+        ("seek_forward_far", "Move forward a hundred steps", "Navigation", Key(Seek(Amount::Steps(100)))),
+        ("sample_back", "Move back one sample", "Navigation", Key(Seek(Amount::Samples(-1)))),
+        ("sample_forward", "Move forward one sample", "Navigation", Key(Seek(Amount::Samples(1)))),
+        ("samples10_back", "Move back ten samples", "Navigation", Key(Seek(Amount::Samples(-10)))),
+        ("samples10_forward", "Move forward ten samples", "Navigation", Key(Seek(Amount::Samples(10)))),
         ("cursor_home", "Go to the start of the sound", "Navigation", Key(CursorHome)),
         ("cursor_end", "Go to the end of the sound", "Navigation", Key(CursorEnd)),
         ("cursor_sel_start", "Go to the start marker", "Navigation", Key(CursorSelStart)),
         ("cursor_sel_end", "Go to the finish marker", "Navigation", Key(CursorSelEnd)),
+        ("cursor_sel_other", "Go to the other end of the selection", "Navigation", Key(CursorOtherEnd)),
         ("nudge_start_back", "Move the start marker back one step", "Navigation", Key(NudgeStartBack)),
         ("nudge_start_forward", "Move the start marker forward one step", "Navigation", Key(NudgeStartForward)),
         ("nudge_end_back", "Move the finish marker back one step", "Navigation", Key(NudgeEndBack)),
@@ -294,6 +367,8 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
         ("speak_length", "Speak selection length", "Information", Menu(ids::SPEAK_LENGTH)),
         ("speak_info", "Speak sound information", "Information", Menu(ids::SPEAK_INFO)),
         ("speak_peak", "Speak selection peak level", "Information", Menu(ids::SPEAK_PEAK)),
+        ("repeat_effect", "Repeat last effect", "Effects", Menu(ids::REPEAT_EFFECT)),
+        ("reopen_effect", "Reopen last effect", "Effects", Menu(ids::REOPEN_EFFECT)),
         ("settings", "Settings", "Options", Menu(ids::SETTINGS)),
         ("keymap", "Keyboard shortcuts", "Options", Menu(ids::KEYMAP)),
         ("keys_help", "Keyboard help", "Help", Menu(ids::KEYS_HELP)),
@@ -359,6 +434,9 @@ const GOLDWAVE: &[(&str, &[&str])] = &[
     ("set_markers", &["Shift+E", "Ctrl+K"]),
     ("insert_silence", &["Ctrl+I", "Ctrl+Shift+I"]),
     ("effect:silence", &["Ctrl+0"]),
+    ("effect:trim_silence", &["Ctrl+Backspace"]),
+    ("repeat_effect", &["Ctrl+R"]),
+    ("reopen_effect", &["Ctrl+Shift+R"]),
     ("play1", &["F2"]),
     ("play2", &["F3"]),
     ("play3", &["F4"]),
@@ -371,6 +449,8 @@ const GOLDWAVE: &[(&str, &[&str])] = &[
     ("goto", &["Ctrl+G"]),
     ("seek_back", &["Left"]),
     ("seek_forward", &["Right"]),
+    ("seek_back_big", &["PageUp"]),
+    ("seek_forward_big", &["PageDown"]),
     ("cursor_home", &["Ctrl+Home"]),
     ("cursor_end", &["Ctrl+End"]),
     ("cursor_sel_start", &["Home", "Ctrl+Left"]),
@@ -410,10 +490,12 @@ const SOUNDFORGE: &[(&str, &[&str])] = &[
     ("delete", &["Delete"]),
     ("trim", &["Ctrl+T"]),
     ("select_all", &["Ctrl+A"]),
-    ("select_none", &["S", "/"]),
+    ("select_toggle", &["S", "/"]),
     ("mark_start", &["I"]),
     ("mark_end", &["O"]),
     ("set_markers", &["Ctrl+Shift+D"]),
+    ("repeat_effect", &["Ctrl+Y", "F4"]),
+    ("reopen_effect", &["Ctrl+Shift+R"]),
     ("goto", &["Ctrl+G"]),
     ("play_stop", &["Space", "F12"]),
     ("play_all", &["Shift+Space", "Shift+F12"]),
@@ -422,8 +504,37 @@ const SOUNDFORGE: &[(&str, &[&str])] = &[
     ("stop", &["Escape"]),
     ("scan_back", &["J"]),
     ("scan_forward", &["L"]),
+    ("pause", &["K"]),
+    ("speed_up", &["F3"]),
+    ("speed_down", &["Shift+F3"]),
+    ("play_preroll", &["Ctrl+Shift+K"]),
     ("seek_back", &["Left"]),
     ("seek_forward", &["Right"]),
+    ("seek_back_big", &["PageUp"]),
+    ("seek_forward_big", &["PageDown"]),
+    ("seek_back_far", &["Ctrl+PageUp"]),
+    ("seek_forward_far", &["Ctrl+PageDown"]),
+    ("sample_back", &["Ctrl+Alt+Left", "NumMinus"]),
+    ("sample_forward", &["Ctrl+Alt+Right", "NumPlus"]),
+    ("samples10_back", &["Ctrl+NumMinus"]),
+    ("samples10_forward", &["Ctrl+NumPlus"]),
+    ("extend_back", &["Shift+Left"]),
+    ("extend_forward", &["Shift+Right"]),
+    ("extend_back_big", &["Shift+PageUp"]),
+    ("extend_forward_big", &["Shift+PageDown"]),
+    ("extend_back_far", &["Ctrl+Shift+PageUp"]),
+    ("extend_forward_far", &["Ctrl+Shift+PageDown"]),
+    ("extend_sample_back", &["Ctrl+Alt+Shift+Left", "Shift+NumMinus"]),
+    ("extend_sample_forward", &["Ctrl+Alt+Shift+Right", "Shift+NumPlus"]),
+    ("extend10_back", &["Ctrl+Shift+NumMinus"]),
+    ("extend10_forward", &["Ctrl+Shift+NumPlus"]),
+    ("select_to_start", &["Ctrl+Shift+Home", "Ctrl+Shift+Left", "Shift+Home"]),
+    ("select_to_end", &["Ctrl+Shift+End", "Ctrl+Shift+Right", "Shift+End"]),
+    ("sel_halve", &[";"]),
+    ("sel_double", &["'"]),
+    ("sel_shift_back", &["Shift+,"]),
+    ("sel_shift_forward", &["Shift+."]),
+    ("cursor_sel_other", &["Num5"]),
     ("zoom_in", &["Up"]),
     ("zoom_out", &["Down"]),
     ("cursor_home", &["Ctrl+Home", "Ctrl+Left"]),
@@ -450,8 +561,12 @@ pub struct Keymap {
 }
 
 impl Keymap {
+    fn table(name: &str) -> &'static [(&'static str, &'static [&'static str])] {
+        if name == "soundforge" { SOUNDFORGE } else { GOLDWAVE }
+    }
+
     pub fn preset(name: &str) -> Self {
-        let table = if name == "soundforge" { SOUNDFORGE } else { GOLDWAVE };
+        let table = Self::table(name);
         let mut binds: HashMap<String, Vec<Combo>> = HashMap::new();
         for (cmd, keys) in table {
             binds.insert(cmd.to_string(), keys.iter().filter_map(|k| Combo::parse(k)).collect());
@@ -521,6 +636,16 @@ impl Keymap {
             let combos: Vec<Combo> = keys.split('|').filter_map(Combo::parse).collect();
             k.binds.insert(cmd.to_string(), combos);
         }
+        // Commands added since the file was saved get their preset keys,
+        // unless the user has since given those keys to something else.
+        for (cmd, keys) in Self::table(&k.preset) {
+            if k.binds.contains_key(*cmd) {
+                continue;
+            }
+            let free: Vec<Combo> =
+                keys.iter().filter_map(|s| Combo::parse(s)).filter(|c| k.command_for(*c).is_none()).collect();
+            k.binds.insert(cmd.to_string(), free);
+        }
         k
     }
 
@@ -581,6 +706,17 @@ mod tests {
     }
 
     #[test]
+    fn number_pad_navigation_keys_act_as_the_ordinary_ones() {
+        assert_eq!(normalize_key(WXK_NUMPAD_RIGHT), WXK_RIGHT);
+        assert_eq!(normalize_key(WXK_NUMPAD_PAGEDOWN), WXK_PAGEDOWN);
+        assert_eq!(normalize_key(WXK_NUMPAD_HOME), WXK_HOME);
+        assert_eq!(normalize_key(WXK_NUMPAD_BEGIN), WXK_NUMPAD5);
+        // Keys with their own meaning are untouched.
+        assert_eq!(normalize_key(WXK_NUMPAD_ADD), WXK_NUMPAD_ADD);
+        assert_eq!(normalize_key(WXK_RIGHT), WXK_RIGHT);
+    }
+
+    #[test]
     fn presets_use_real_commands_and_valid_keys() {
         let ids: Vec<String> = commands().into_iter().map(|c| c.id).collect();
         for (table, name) in [(GOLDWAVE, "goldwave"), (SOUNDFORGE, "soundforge")] {
@@ -606,6 +742,19 @@ mod tests {
         let back = Keymap::parse(&k.to_text());
         assert_eq!(back.command_for(f2), Some("save"));
         assert_eq!(back.keys("save").len(), 2);
+    }
+
+    #[test]
+    fn older_saved_maps_gain_new_commands_without_stealing_keys() {
+        // A keys.ini saved before repeat_effect existed, where the user had
+        // put Ctrl+Shift+R on Save.
+        let old = "preset = goldwave\nsave = Ctrl+Shift+R\nplay1 = F2\n";
+        let k = Keymap::parse(old);
+        assert_eq!(k.command_for(Combo::parse("Ctrl+R").unwrap()), Some("repeat_effect"));
+        assert_eq!(k.command_for(Combo::parse("Ctrl+Shift+R").unwrap()), Some("save"));
+        assert!(k.keys("reopen_effect").is_empty());
+        // Commands the file does mention keep exactly what it says.
+        assert_eq!(k.keys("play1").len(), 1);
     }
 
     #[test]

@@ -35,6 +35,7 @@ const LAYOUT: &[Entry] = &[
     Item("flanger", "Flan&ger..."),
     Item("invert", "&Invert"),
     Item("limiter", "&Limiter..."),
+    Item("pitch", "&Pitch..."),
     Item("reverb", "Re&verb..."),
     Item("reverse", "&Reverse"),
     Item("room_reverb", "R&oom Reverb..."),
@@ -49,7 +50,8 @@ const LAYOUT: &[Entry] = &[
             ("swap", "Swap &Left and Right"),
         ],
     ),
-    Item("tremolo", "&Tremolo..."),
+    Item("time", "&Time..."),
+    Item("tremolo", "Tre&molo..."),
     Sub(
         "Vol&ume",
         &[
@@ -63,13 +65,34 @@ const LAYOUT: &[Entry] = &[
     ),
 ];
 
+/// Effects that live in another menu, as in GoldWave (Trim Silence is in
+/// the Edit menu). `state::build_menus` places them.
+#[cfg_attr(not(test), allow(dead_code))] // checked by the tests below
+pub const ELSEWHERE: &[&str] = &["trim_silence"];
+
 /// Menu command id for the effect with this registry id.
-fn command_id(effect: &str) -> Option<i32> {
+pub fn command_id(effect: &str) -> Option<i32> {
     fastedit_dsp::registry().iter().position(|e| e.id() == effect).map(|i| ids::EFFECT_BASE + i as i32)
 }
 
 pub fn build() -> Menu {
     let menu = Menu::builder().build();
+    // Repeat / reopen the last effect, above the effects themselves. Their
+    // mnemonics (a, n) aren't used by any effect below.
+    let l = crate::state::menu_label;
+    menu.append(
+        ids::REPEAT_EFFECT,
+        &l(ids::REPEAT_EFFECT, "Repe&at Last Effect"),
+        "Apply the last effect again with the same settings",
+        ItemKind::Normal,
+    );
+    menu.append(
+        ids::REOPEN_EFFECT,
+        &l(ids::REOPEN_EFFECT, "Reope&n Last Effect..."),
+        "Open the last effect's settings again",
+        ItemKind::Normal,
+    );
+    menu.append_separator();
     for entry in LAYOUT {
         match entry {
             Item(id, label) => {
@@ -120,7 +143,15 @@ mod tests {
         let unique: HashSet<_> = listed.iter().collect();
         assert_eq!(unique.len(), listed.len(), "an effect is listed twice");
         for e in fastedit_dsp::registry() {
-            assert!(listed.contains(&e.id()), "{} is missing from the Effect menu", e.id());
+            assert!(
+                listed.contains(&e.id()) || ELSEWHERE.contains(&e.id()),
+                "{} is missing from the Effect menu",
+                e.id()
+            );
+        }
+        for id in ELSEWHERE {
+            assert!(!listed.contains(id), "{id} is in two menus");
+            assert!(command_id(id).is_some(), "{id} is not a registered effect");
         }
         for id in &listed {
             assert!(command_id(id).is_some(), "{id} is not a registered effect");
@@ -129,12 +160,14 @@ mod tests {
 
     #[test]
     fn mnemonics_are_unique_per_menu() {
-        let top: Vec<&str> = LAYOUT
+        let mut top: Vec<&str> = LAYOUT
             .iter()
             .map(|e| match e {
                 Item(_, l) | Sub(l, _) => *l,
             })
             .collect();
+        // The repeat/reopen items above the effects share the menu.
+        top.extend(["Repe&at Last Effect", "Reope&n Last Effect..."]);
         check_unique(&top);
         for e in LAYOUT {
             if let Sub(_, items) = e {

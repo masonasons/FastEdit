@@ -29,6 +29,10 @@ pub struct App {
     /// Set while playing in a selection mode (Selection, Loop Selection):
     /// the region last given to the engine, so marker changes can follow.
     play_sel: Option<std::ops::Range<usize>>,
+    /// Varispeed (Sound Forge F3/Shift+F3): playback rate, pitched. 1 = normal.
+    play_speed: f64,
+    /// The selection before Toggle Selection cleared it, to bring it back.
+    prev_sel: Option<(usize, usize)>,
     /// Format of the last save this session (starts from the setting).
     pub save_format: SaveFormat,
     _timer: Option<Timer<Frame>>,
@@ -89,6 +93,8 @@ pub fn build_ui(frame: Frame) {
         clipboard: None,
         scan: None,
         play_sel: None,
+        play_speed: 1.0,
+        prev_sel: None,
         keymap: crate::keymap::Keymap::load(settings.space_stops),
         save_format: settings.save_format,
         settings,
@@ -169,6 +175,9 @@ pub fn menu_label(id: Id, base: &str) -> String {
 
 fn build_menus() -> MenuBar {
     let l = menu_label;
+    // Trim Silence is an effect (dialog, preview, repeat) that GoldWave keeps
+    // in the Edit menu.
+    let trim_silence = crate::effects_menu::command_id("trim_silence").unwrap_or(ids::TRIM);
     let file = Menu::builder()
         .append_item(ids::NEW, &l(ids::NEW, "&New..."), "Create a new, empty sound")
         .append_item(ids::OPEN, &l(ids::OPEN, "&Open..."), "Open an audio file")
@@ -188,9 +197,14 @@ fn build_menus() -> MenuBar {
         .append_item(ids::CUT, &l(ids::CUT, "Cu&t"), "Cut the selection")
         .append_item(ids::COPY, &l(ids::COPY, "&Copy"), "Copy the selection")
         .append_item(ids::PASTE, &l(ids::PASTE, "&Paste"), "Insert the clipboard at the cursor")
-        .append_item(ids::MIX_PASTE, &l(ids::MIX_PASTE, "&Mix"), "Mix the clipboard into the sound at the cursor")
+        .append_item(ids::MIX_PASTE, &l(ids::MIX_PASTE, "&Mix..."), "Mix the clipboard into the sound: position, volume, invert, fit to selection")
         .append_item(ids::DELETE, &l(ids::DELETE, "&Delete"), "Delete the selection")
         .append_item(ids::TRIM, &l(ids::TRIM, "T&rim to Selection"), "Keep only the selection")
+        .append_item(
+            trim_silence,
+            &l(trim_silence, "Trim Si&lence..."),
+            "Remove silence at the start and end of the selection (or the whole sound)",
+        )
         .append_separator()
         .append_item(ids::SELECT_ALL, &l(ids::SELECT_ALL, "Select &All"), "")
         .append_item(ids::SELECT_NONE, &l(ids::SELECT_NONE, "Select &None"), "")
@@ -456,6 +470,9 @@ impl App {
         if let Some(en) = self.engine.as_mut() {
             en.set_processor(None);
             en.play(from, region, looping);
+            if self.play_speed != 1.0 {
+                en.set_speed(self.play_speed);
+            }
         } else {
             self.say("No audio output device");
         }
@@ -520,6 +537,7 @@ impl App {
         if !self.need_doc() {
             return;
         }
+        self.play_speed = 1.0;
         if !self.is_playing() {
             self.play(PlayMode::FromCursor);
             return;
@@ -568,8 +586,9 @@ impl App {
 
     pub fn scan_end(&mut self, key: i32) {
         let Some(scan) = self.scan.take_if(|s| s.key == key) else { return };
+        let speed = self.play_speed;
         if let Some(en) = self.engine.as_mut() {
-            en.set_speed(1.0);
+            en.set_speed(speed);
         }
         if !scan.resume {
             let pos = self.here();
@@ -626,6 +645,138 @@ impl App {
         let target = (self.here() as isize + steps * step).max(0) as usize;
         let quiet = !self.settings.speak_while_seeking;
         self.move_to_quiet(target, quiet);
+    }
+
+    fn step_frames(&self) -> isize {
+        ZOOM_LEVELS[self.zoom].frames(self.rate()) as isize
+    }
+
+    /// Move by `steps` zoom steps (Page Up/Down use 10 or 100).
+    pub fn seek_by(&mut self, amount: crate::keymap::Amount) {
+        if !self.need_doc() {
+            return;
+        }
+        let delta = self.amount_frames(amount);
+        let target = (self.here() as isize + delta).max(0) as usize;
+        let quiet = !self.settings.speak_while_seeking;
+        self.move_to_quiet(target, quiet);
+    }
+
+    fn amount_frames(&self, amount: crate::keymap::Amount) -> isize {
+        match amount {
+            crate::keymap::Amount::Steps(n) => n as isize * self.step_frames(),
+            crate::keymap::Amount::Samples(n) => n as isize,
+        }
+    }
+
+    /// Sound Forge Shift+arrows: extend the selection from the cursor. The
+    /// cursor moves with the growing edge; the other end stays put. Starting
+    /// with no selection (or the cursor away from it) starts at the cursor.
+    pub fn extend_by(&mut self, amount: crate::keymap::Amount) {
+        if !self.need_doc() {
+            return;
+        }
+        let delta = self.amount_frames(amount);
+        self.doc.as_mut().unwrap().extend_selection(delta);
+        if self.settings.speak_marker_nudge {
+            let len = self.doc.as_ref().unwrap().selection().len();
+            let msg = format!("Selection {}", self.fmt(len));
+            self.say(&msg);
+        }
+        self.update_status();
+    }
+
+    fn say_selection(&mut self) {
+        let len = self.doc.as_ref().map_or(0, |d| d.selection().len());
+        let msg = format!("Selection {}", self.fmt(len));
+        self.update_status();
+        self.say(&msg);
+    }
+
+    /// Select from the cursor to the start (`to_end` false) or end of the sound.
+    pub fn select_to(&mut self, to_end: bool) {
+        if !self.need_doc() {
+            return;
+        }
+        self.doc.as_mut().unwrap().select_to_edge(to_end);
+        self.say_selection();
+    }
+
+    /// `;` halves and `'` doubles the selection's length, from its start.
+    pub fn scale_selection(&mut self, double: bool) {
+        if !self.need_doc() {
+            return;
+        }
+        if !self.doc.as_mut().unwrap().scale_selection(double) {
+            self.say("No selection");
+            return;
+        }
+        self.say_selection();
+    }
+
+    /// `<` / `>`: move the selection back or forward by its own length.
+    pub fn shift_selection(&mut self, forward: bool) {
+        if !self.need_doc() {
+            return;
+        }
+        if !self.doc.as_mut().unwrap().shift_selection(forward) {
+            self.say("No selection");
+            return;
+        }
+        let start = self.doc.as_ref().unwrap().selection().start;
+        let msg = format!("Selection from {}", self.fmt(start));
+        self.update_status();
+        self.say(&msg);
+    }
+
+    /// S or `/`: clear the selection, or bring the cleared one back.
+    pub fn toggle_selection(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        let d = self.doc.as_mut().unwrap();
+        let sel = d.selection();
+        if !sel.is_empty() {
+            self.prev_sel = Some((sel.start, sel.end));
+            d.select_none();
+            self.update_status();
+            self.say("Selection cleared");
+        } else if let Some((a, b)) = self.prev_sel {
+            d.set_selection(a, b);
+            self.say_selection();
+        } else {
+            self.say("No selection to restore");
+        }
+    }
+
+    /// Number pad 5: jump to the other end of the selection.
+    pub fn cursor_other_end(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        let d = self.doc.as_ref().unwrap();
+        let (sel, cur) = (d.selection(), d.cursor());
+        let to = if cur == sel.start { sel.end } else { sel.start };
+        self.move_to(to);
+    }
+
+    /// Varispeed (F3 / Shift+F3): playback a semitone faster or slower,
+    /// pitched like tape. K returns to normal speed.
+    pub fn change_speed(&mut self, up: bool) {
+        let factor = 2f64.powf(if up { 1.0 } else { -1.0 } / 12.0);
+        let mut v = (self.play_speed * factor).clamp(0.25, 4.0);
+        if (v - 1.0).abs() < 1e-6 {
+            v = 1.0;
+        }
+        self.play_speed = v;
+        if self.is_playing() && self.scan.is_none() {
+            if let Some(en) = self.engine.as_mut() {
+                en.set_speed(v);
+            }
+        }
+        if self.settings.speak_speed {
+            self.say(&format!("Speed {:.0} percent", v * 100.0));
+        }
     }
 
     /// Apply new settings from the dialog and save them.

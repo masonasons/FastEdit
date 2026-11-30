@@ -8,4 +8,4 @@ pub mod io;
 pub mod time;
 
 pub use audio::{Audio, AudioBuilder};
-pub use document::{Document, Selection};
+pub use document::{Document, MixOptions, Selection};

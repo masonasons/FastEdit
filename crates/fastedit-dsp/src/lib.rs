@@ -11,6 +11,9 @@ mod effects;
 mod fastplay;
 mod generators;
 mod render;
+/// Time and Pitch: resampling, Sonic (FastPlay's Speedy/Sonic, ported) and
+/// Signalsmith Stretch (FastPlay's, through a C++ shim).
+mod timepitch;
 
 pub use effects::registry;
 pub use generators::{generate, generators};
@@ -42,6 +45,11 @@ pub struct ParamSpec {
     /// in bounds anywhere within them.
     pub limit_min: f32,
     pub limit_max: f32,
+    /// When to show this control, given all current values (in `params()`
+    /// order). `None` = always. Hidden controls are skipped by Tab, so a
+    /// dialog only offers settings that apply (e.g. Semitones only in Rate
+    /// mode). Hidden params still pass their value to the effect.
+    pub visible: Option<fn(&[f32]) -> bool>,
 }
 
 impl ParamSpec {
@@ -63,7 +71,13 @@ impl ParamSpec {
             default,
             limit_min: min,
             limit_max: max,
+            visible: None,
         }
+    }
+    /// Show this control only when `f(values)` is true.
+    pub const fn shown_when(mut self, f: fn(&[f32]) -> bool) -> Self {
+        self.visible = Some(f);
+        self
     }
     /// Allow typed values beyond the normal range, up to these hard limits.
     pub const fn limits(mut self, lo: f32, hi: f32) -> Self {
@@ -72,7 +86,16 @@ impl ParamSpec {
         self
     }
     pub const fn choice(id: &'static str, name: &'static str, options: &'static [&'static str], default: usize) -> Self {
-        Self { id, name, unit: "", kind: ParamKind::Choice(options), default: default as f32, limit_min: 0.0, limit_max: 0.0 }
+        Self {
+            id,
+            name,
+            unit: "",
+            kind: ParamKind::Choice(options),
+            default: default as f32,
+            limit_min: 0.0,
+            limit_max: 0.0,
+            visible: None,
+        }
     }
     pub const fn toggle(id: &'static str, name: &'static str, default: bool) -> Self {
         Self {
@@ -83,6 +106,7 @@ impl ParamSpec {
             default: if default { 1.0 } else { 0.0 },
             limit_min: 0.0,
             limit_max: 1.0,
+            visible: None,
         }
     }
 
@@ -215,7 +239,10 @@ pub trait Effect: Sync {
     /// Build a processor. Offline effects may return a no-op processor.
     fn create(&self, ctx: &Ctx, params: &[f32]) -> Box<dyn Processor>;
     /// Offline effects implement this instead of meaningful processing.
-    fn offline(&self, _input: &mut [Vec<f32>], _params: &[f32]) {}
+    /// `input` is the selection, planar; channels may be resized (all to
+    /// the same length) to change the selection's length (Time, Pitch in
+    /// Rate mode). `rate` is the sample rate.
+    fn offline(&self, _input: &mut [Vec<f32>], _params: &[f32], _rate: f32) {}
 
     fn defaults(&self) -> Vec<f32> {
         self.params().iter().map(|p| p.default).collect()

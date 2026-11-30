@@ -13,6 +13,9 @@ pub struct Form {
     pub dlg: Dialog,
     grid: FlexGridSizer,
     root: BoxSizer,
+    /// The label made for the most recent control (None after a checkbox,
+    /// which carries its own), so callers can hide it with its control.
+    last_label: std::cell::RefCell<Option<StaticText>>,
 }
 
 impl Form {
@@ -21,12 +24,18 @@ impl Form {
         let grid = FlexGridSizer::builder(0, 2).with_gap(Size::new(8, 8)).build();
         grid.add_growable_col(1, 1);
         let root = BoxSizer::builder(Orientation::Vertical).build();
-        Form { dlg, grid, root }
+        Form { dlg, grid, root, last_label: std::cell::RefCell::new(None) }
     }
 
     fn label(&self, text: &str) {
         let l = StaticText::builder(&self.dlg).with_label(&format!("{text}:")).build();
         self.grid.add(&l, 0, SizerFlag::AlignCenterVertical, 0);
+        *self.last_label.borrow_mut() = Some(l);
+    }
+
+    /// The label created for the last control added (None for checkboxes).
+    pub fn last_label(&self) -> Option<StaticText> {
+        self.last_label.borrow().clone()
     }
 
     pub fn text(&self, label: &str, value: &str) -> TextCtrl {
@@ -84,6 +93,7 @@ impl Form {
     pub fn checkbox(&self, label: &str, value: bool) -> CheckBox {
         // Checkboxes carry their own label; keep the two-column grid aligned.
         self.grid.add_spacer(0);
+        *self.last_label.borrow_mut() = None;
         let c = CheckBox::builder(&self.dlg).with_label(label).build();
         c.set_value(value);
         self.grid.add(&c, 1, SizerFlag::Expand, 0);
@@ -238,6 +248,155 @@ pub fn insert_silence() {
             _ => invalid("Enter a length like 2s or 500ms", &t),
         }
     }
+}
+
+/// The Mix dialog's settings, remembered between uses.
+#[derive(Clone, Copy)]
+struct MixSettings {
+    at_start_marker: bool,
+    offset_secs: f64,
+    volume_db: f64,
+    invert: bool,
+    fit: bool,
+}
+
+thread_local! {
+    static LAST_MIX: std::cell::Cell<MixSettings> = const {
+        std::cell::Cell::new(MixSettings { at_start_marker: false, offset_secs: 0.0, volume_db: 0.0, invert: false, fit: false })
+    };
+}
+
+/// Edit > Mix (Ctrl+M): mix the clipboard into the sound, GoldWave style:
+/// where it starts (cursor or start marker, plus an offset), its volume,
+/// invert, and trim/loop to fit the selection. F4 previews the mixed part.
+pub fn mix() {
+    let Some(Some((f, rate, has_sel))) = with(|s| {
+        if !s.need_doc() {
+            return None;
+        }
+        if s.clipboard.is_none() {
+            s.say("Clipboard is empty");
+            return None;
+        }
+        s.stop_for_edit();
+        let d = s.doc.as_ref().unwrap();
+        Some((s.frame, d.rate(), !d.selection().is_empty()))
+    }) else {
+        return;
+    };
+    let last = LAST_MIX.with(|l| l.get());
+    let form = Form::new(&f, "Mix");
+    let at = form.choice("Mix at", &["Cursor", "Start marker"], last.at_start_marker as usize);
+    let offset =
+        form.number_limited("Time where mix will begin, after that point (s)", 0.0, 600.0, (0.0, 86_400.0), last.offset_secs, 0.1, 3);
+    let volume = form.number_limited("Clipboard volume (dB)", -60.0, 12.0, (-120.0, 24.0), last.volume_db, 0.5, 1);
+    let invert = form.checkbox("Invert the clipboard", last.invert);
+    let fit = has_sel.then(|| form.checkbox("Trim or loop the clipboard to fit the selection", last.fit));
+    let preview_btn = Button::builder(&form.dlg).with_label("&Preview (F4)").build();
+    let stop_btn = Button::builder(&form.dlg).with_label("S&top (F8)").build();
+    form.finish_layout(&[preview_btn, stop_btn]);
+
+    let read = {
+        let (offset, volume) = (offset.clone(), volume.clone());
+        move || MixSettings {
+            at_start_marker: at.get_selection() == Some(1),
+            offset_secs: offset.value(),
+            volume_db: volume.value(),
+            invert: invert.is_checked(),
+            fit: fit.is_some_and(|c| c.is_checked()),
+        }
+    };
+    // The document range and mix options these settings mean.
+    let options = move |m: MixSettings, d: &Document| {
+        let sel = d.selection();
+        let base = if m.at_start_marker { sel.start } else { d.cursor() };
+        let off = (m.offset_secs * rate as f64).round() as usize;
+        let at = (base + off).min(d.len());
+        let gain = fastedit_dsp::db_to_gain(m.volume_db as f32) * if m.invert { -1.0 } else { 1.0 };
+        // Fit to the rest of the selection after the start point.
+        let fit_len = (m.fit && !sel.is_empty()).then(|| sel.end.saturating_sub(at)).filter(|n| *n > 0);
+        fastedit_core::MixOptions { at, gain, fit_len }
+    };
+
+    let preview = {
+        let read = read.clone();
+        move || {
+            with(|s| {
+                let (Some(d), Some(clip)) = (s.doc.as_ref(), s.clipboard.as_ref()) else { return };
+                let (_, mixed) = d.mix_result(clip, options(read(), d));
+                let len = mixed.len();
+                match s.engine.as_mut() {
+                    Some(en) if len > 0 => {
+                        en.stop();
+                        en.set_processor(None);
+                        en.set_source(std::sync::Arc::new(mixed));
+                        en.play(0, 0..len, true);
+                    }
+                    Some(_) => {}
+                    None => s.say("No audio output device"),
+                }
+            });
+        }
+    };
+    let stop = || {
+        with(|s| {
+            if let Some(en) = s.engine.as_mut() {
+                en.stop();
+            }
+        });
+    };
+    {
+        let p = preview.clone();
+        preview_btn.on_click(move |_| p());
+    }
+    stop_btn.on_click(move |_| stop());
+    {
+        let p = preview.clone();
+        form.dlg.on_char_hook(move |e: WindowEventData| {
+            let mut handled = false;
+            if let WindowEventData::Keyboard(k) = &e {
+                if !k.control_down() && !k.alt_down() {
+                    match k.get_key_code().unwrap_or(0) {
+                        WXK_F4 => {
+                            p();
+                            handled = true;
+                        }
+                        WXK_F8 => {
+                            stop();
+                            handled = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            e.skip(!handled);
+        });
+    }
+
+    at.set_focus();
+    let ok = form.show();
+    let m = read();
+    // The preview swapped the engine's source; give it the sound back.
+    with(|s| {
+        if let Some(en) = s.engine.as_mut() {
+            en.stop();
+        }
+        s.sync_engine();
+    });
+    if !ok {
+        with(|s| s.say("Cancelled"));
+        return;
+    }
+    LAST_MIX.with(|l| l.set(m));
+    with(|s| {
+        let Some(clip) = s.clipboard.clone() else { return };
+        let d = s.doc.as_mut().unwrap();
+        let opts = options(m, d);
+        d.mix("Mix", &clip, opts);
+        let len = s.doc.as_ref().unwrap().selection().len();
+        let msg = format!("Mixed {}", s.fmt(len));
+        s.edited(&msg);
+    });
 }
 
 /// Notes after the generated shortcut list in the keyboard help.

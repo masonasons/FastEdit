@@ -73,6 +73,11 @@ checked); Linux is not built yet.
   that never reached the handler; a "stereo" echo that sounded mono with
   centred input). Tests should use realistic input (centred stereo, long
   playback), and say plainly what was and wasn't verified.
+- **Never drive the user's desktop.** Don't launch the GUI, send keystrokes
+  (SendKeys/AppActivate) or run UI-automation scripts on their machine: they
+  use it with a screen reader while you work. Put logic where unit tests can
+  reach it (e.g. selection maths in `fastedit-core`'s `Document`), and ask the
+  user to try anything that needs the running app.
 
 ## Effects architecture
 
@@ -96,6 +101,29 @@ checked); Linux is not built yet.
   randomise live changes across them.
 - `presets()`: each preset holds one value per param, in `params()` order. The
   dialog shows a Preset list first; editing a value by hand flips it to Custom.
+- `ParamSpec::shown_when(fn(&[f32]) -> bool)`: the dialog shows a control
+  (and its label) only when that's true for the current values; hidden
+  controls are skipped by Tab (e.g. Time's Semitones only in Rate mode).
+- `Render::Offline` effects (Time, Pitch, Reverse) get
+  `offline(input, params, rate)` and may change the selection's length. Their
+  F4 preview renders the first 20 s of the selection, plays it looped, and
+  re-renders 350 ms after a setting changes.
+- Time and Pitch (`timepitch.rs`): Rate (Kaiser-windowed sinc resampler),
+  Windowed (Rust port of Sonic from FastPlay's deps), Signalsmith Stretch
+  (vendored C++ from FastPlay, built via `cc` + `cpp/stretch_shim.cpp`, set up
+  like FastPlay's `tempo_processor.cpp`). Engine settings are appended params
+  shown per mode: resampling quality; Sonic pitch range and thorough search;
+  Signalsmith Default/Cheaper/Custom (block, interval), and for Pitch
+  preserve formants, formant shift and tonality limit. Defaults are
+  bit-identical to the original output (tested by stored hashes).
+- Trim Silence (`effects.rs`, GoldWave's: Leading/Trailing/Both,
+  threshold dB, silence to keep) is an Offline effect shown in the **Edit**
+  menu (Ctrl+Backspace) via `effects_menu::ELSEWHERE`. If nothing is above
+  the threshold it leaves the audio alone.
+- Edit > Mix (Ctrl+M) is a dialog (`dialogs::mix`): at cursor or start
+  marker plus an offset, clipboard volume, invert, trim/loop to fit the
+  selection, F4 preview. The maths is `Document::mix_result` / `mix` with
+  `MixOptions` (unit-tested).
 - Effect ids are stable (they key the menu layout and remembered values).
   New effects must also be added to `app/src/effects_menu.rs`; its tests fail
   if an effect is missing or a menu mnemonic repeats.
@@ -148,8 +176,21 @@ checked); Linux is not built yet.
   and J/L hold to scan, K normal play, F7 pause, F8/Escape stop, Space
   play/pause, `[`/`]` set markers, Shift+←/→ and Ctrl+Shift+←/→ nudge the
   markers, ←/→ move by step, ↑/↓ change step, Home/End go to the markers,
-  Ctrl+Home/End to the ends, 1–6 speak info, F1 keyboard help (generated from
-  the keymap).
+  Ctrl+Home/End to the ends, 1–6 speak info, Ctrl+R repeat last effect,
+  Ctrl+Shift+R reopen last effect, F1 keyboard help (generated from the
+  keymap).
+- Sound Forge preset also has its selection/movement keys from forge.txt:
+  Page Up/Down (×10 steps, Ctrl ×100), samples (Ctrl+Alt+arrows, number pad
+  ±), Shift+arrows/Page keys extend the selection from the cursor,
+  Ctrl+Shift+Home/End select to the ends, `;`/`'` halve/double, Shift+,/.
+  shift the selection, S or / toggles it, Num5 other end, F3/Shift+F3
+  varispeed, K pause, Ctrl+Shift+K pre-roll. Selection maths lives in
+  `Document` (`extend_selection` etc.) with unit tests.
+- Number-pad navigation keys (Num Lock off) are normalised to the ordinary
+  keys (`keymap::normalize_key`); number-pad 5 "Begin" acts as Num5.
+- Saved `keys.ini` files list every command that existed when saved; on load,
+  commands missing from the file get their preset keys if those keys are
+  still free (so new commands work for existing users).
 
 Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, Help.
 
@@ -157,5 +198,5 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, Help.
 
 Linux build; checking the macOS app with VoiceOver; GPU waveform view for sighted collaborators;
 applying effects off the UI thread; system clipboard; FastPlay convolution
-and 3D audio (HRTF) ports; pitch/tempo; noise reduction; recording; multiple
+and 3D audio (HRTF) ports; noise reduction; recording; multiple
 files; Opus saving; effect preset saving.

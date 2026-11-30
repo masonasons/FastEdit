@@ -39,7 +39,7 @@ pub fn apply(effect: &dyn Effect, params: &[f32], audio: &Audio, range: Range<us
                 d.extend_from_slice(s);
             }
         });
-        effect.offline(&mut chans, params);
+        effect.offline(&mut chans, params, audio.rate() as f32);
         return Rendered { audio: Audio::from_planar(audio.rate(), chans), replace: range };
     }
 
@@ -245,7 +245,7 @@ mod extremes {
     use fastedit_core::Audio;
 
     use super::apply;
-    use crate::{Ctx, Effect, ParamKind, generate, generators, registry};
+    use crate::{Ctx, Effect, ParamKind, Render, generate, generators, registry};
 
     const RATE: u32 = 44100;
     /// About 0.3 s.
@@ -346,7 +346,11 @@ mod extremes {
                         params[i] = v;
                         let what = format!("{} {} = {v}, {channels} ch", e.id(), e.params()[i].id);
                         let out = apply(*e, &params, &source, 0..FRAMES);
-                        assert!(out.audio.len() >= FRAMES, "{what}: too short");
+                        // Offline effects may change the length (Time, Pitch).
+                        if e.render() != Render::Offline {
+                            assert!(out.audio.len() >= FRAMES, "{what}: too short");
+                        }
+                        assert!(!out.audio.is_empty(), "{what}: empty");
                         assert_eq!(out.audio.channels(), channels, "{what}");
                         check(&out.audio, &what);
                     }

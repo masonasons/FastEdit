@@ -49,6 +49,9 @@ pub fn registry() -> &'static [&'static dyn Effect] {
         // Special
         &Invert,
         &Reverse,
+        &TrimSilence,
+        &crate::timepitch::Pitch,
+        &crate::timepitch::Time,
     ]
 }
 
@@ -101,7 +104,7 @@ macro_rules! effect_meta {
 }
 
 /// Processor that does nothing (offline effects).
-struct NoOp;
+pub(crate) struct NoOp;
 impl Processor for NoOp {
     fn set_params(&mut self, _: &[f32]) {}
     fn reset(&mut self) {}
@@ -1002,9 +1005,128 @@ impl Effect for Reverse {
     fn create(&self, _: &Ctx, _: &[f32]) -> Box<dyn Processor> {
         Box::new(NoOp)
     }
-    fn offline(&self, input: &mut [Vec<f32>], _: &[f32]) {
+    fn offline(&self, input: &mut [Vec<f32>], _: &[f32], _: f32) {
         for c in input {
             c.reverse();
         }
+    }
+}
+
+/// GoldWave's Trim Silence (Edit menu, Ctrl+Backspace): remove leading
+/// and/or trailing silence from the selection (or the whole sound),
+/// optionally keeping a little of it.
+pub struct TrimSilence;
+const TRIM_MODES: &[&str] = &["Leading silence", "Trailing silence", "Both"];
+static TRIM_PARAMS: [ParamSpec; 3] = [
+    ParamSpec::choice("mode", "Trim", TRIM_MODES, 2),
+    ParamSpec::number("threshold", "Threshold", "dB", -90.0, 0.0, -40.0, 1.0, 1).limits(-150.0, 0.0),
+    ParamSpec::number("keep", "Silence to keep", "s", 0.0, 5.0, 0.0, 0.1, 2).limits(0.0, 600.0),
+];
+
+/// The frames of `input` to keep after trimming.
+fn trim_range(input: &[Vec<f32>], params: &[f32], rate: f32) -> std::ops::Range<usize> {
+    let len = input.first().map_or(0, Vec::len);
+    let mode = params[0].round().clamp(0.0, 2.0) as usize;
+    let (leading, trailing) = (mode != 1, mode != 0);
+    let threshold = db_to_gain(params[1].clamp(-150.0, 0.0));
+    let keep = (params[2].clamp(0.0, 600.0) * rate.max(1.0)) as usize;
+    // A frame is sound if any channel is above the threshold.
+    let loud = |i: usize| input.iter().any(|c| c[i].abs() > threshold);
+    let first = (0..len).find(|&i| loud(i));
+    let Some(first) = first else {
+        // Nothing above the threshold: that usually means the threshold is
+        // set too high, so leave the audio alone rather than delete it all.
+        return 0..len;
+    };
+    let last = (first..len).rev().find(|&i| loud(i)).unwrap_or(first);
+    let start = if leading { first.saturating_sub(keep) } else { 0 };
+    let end = if trailing { (last + 1 + keep).min(len) } else { len };
+    start..end
+}
+
+impl Effect for TrimSilence {
+    effect_meta!(TrimSilence, "trim_silence", "Trim Si&lence...", Special);
+    fn params(&self) -> &'static [ParamSpec] {
+        &TRIM_PARAMS
+    }
+    fn render(&self) -> Render {
+        Render::Offline
+    }
+    fn create(&self, _: &Ctx, _: &[f32]) -> Box<dyn Processor> {
+        Box::new(NoOp)
+    }
+    fn offline(&self, input: &mut [Vec<f32>], params: &[f32], rate: f32) {
+        let keep = trim_range(input, params, rate);
+        for c in input.iter_mut() {
+            c.truncate(keep.end);
+            c.drain(..keep.start);
+        }
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    /// 1 s silence, 1 s tone, 1 s silence at 1 kHz (stereo, tone only on the right).
+    fn padded() -> Vec<Vec<f32>> {
+        let mut l = vec![0.0f32; 3000];
+        let mut r = vec![0.0f32; 3000];
+        for i in 1000..2000 {
+            r[i] = 0.5 * ((i as f32) * 0.3).sin();
+            l[i] = 0.0;
+        }
+        // Faint noise in the "silence", below -40 dB.
+        for (i, s) in l.iter_mut().enumerate() {
+            if !(1000..2000).contains(&i) {
+                *s = if i % 2 == 0 { 0.001 } else { -0.001 };
+            }
+        }
+        vec![l, r]
+    }
+
+    fn trimmed(mode: f32, threshold: f32, keep: f32) -> Vec<Vec<f32>> {
+        let mut x = padded();
+        TrimSilence.offline(&mut x, &[mode, threshold, keep], 1000.0);
+        x
+    }
+
+    #[test]
+    fn trims_both_ends_by_default() {
+        let x = trimmed(2.0, -40.0, 0.0);
+        let len = x[0].len();
+        // Loud from about frame 1001 to 1999 (sin(0) at 1000 is silent).
+        assert!((997..=1000).contains(&len), "{len}");
+        assert_eq!(x[0].len(), x[1].len());
+        assert!(x[1][0].abs() > 0.0 || x[1][1].abs() > 0.01);
+    }
+
+    #[test]
+    fn leading_or_trailing_only_and_keep() {
+        let lead = trimmed(0.0, -40.0, 0.0);
+        assert!((1997..=2000).contains(&lead[0].len()), "{}", lead[0].len());
+        let trail = trimmed(1.0, -40.0, 0.0);
+        assert!((1998..=2001).contains(&trail[0].len()), "{}", trail[0].len());
+        // Keep 0.1 s (100 frames) at each end.
+        let kept = trimmed(2.0, -40.0, 0.1);
+        assert!((1197..=1200).contains(&kept[0].len()), "{}", kept[0].len());
+    }
+
+    #[test]
+    fn threshold_counts_noise_as_sound_when_low() {
+        // At -80 dB the ±0.001 noise (-60 dB) counts as sound: nothing trimmed.
+        let x = trimmed(2.0, -80.0, 0.0);
+        assert_eq!(x[0].len(), 3000);
+    }
+
+    #[test]
+    fn nothing_above_threshold_leaves_audio_alone() {
+        let mut x = vec![vec![0.0f32; 500]; 2];
+        TrimSilence.offline(&mut x, &[2.0, -40.0, 0.1], 1000.0);
+        assert_eq!(x[0].len(), 500);
+        // A 0 dB threshold with a -6 dB tone: nothing counts as sound.
+        let mut y = padded();
+        TrimSilence.offline(&mut y, &[2.0, 0.0, 0.0], 1000.0);
+        assert_eq!(y[0].len(), 3000);
     }
 }

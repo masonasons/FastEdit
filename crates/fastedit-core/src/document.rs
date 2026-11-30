@@ -136,6 +136,61 @@ impl Document {
         self.sel = Selection { start: self.cursor, end: self.cursor };
     }
 
+    /// Extend the selection from the cursor by `delta` frames (Sound Forge's
+    /// Shift+arrows). The cursor moves with the growing edge and the other
+    /// end stays put; with no selection, or the cursor away from it, the
+    /// selection starts at the cursor.
+    pub fn extend_selection(&mut self, delta: isize) {
+        let (sel, cur) = (self.sel, self.cursor);
+        let anchor = if sel.is_empty() {
+            cur
+        } else if cur == sel.end {
+            sel.start
+        } else if cur == sel.start {
+            sel.end
+        } else {
+            cur
+        };
+        let new = (cur as isize + delta).clamp(0, self.len() as isize) as usize;
+        self.set_selection(anchor, new);
+        self.cursor = new;
+    }
+
+    /// Select from the cursor to the start or end of the sound.
+    pub fn select_to_edge(&mut self, to_end: bool) {
+        let edge = if to_end { self.len() } else { 0 };
+        self.set_selection(self.cursor, edge);
+    }
+
+    /// Halve or double the selection's length, keeping its start. False if
+    /// there's no selection.
+    pub fn scale_selection(&mut self, double: bool) -> bool {
+        let sel = self.sel;
+        if sel.is_empty() {
+            return false;
+        }
+        let len = if double { sel.len() * 2 } else { (sel.len() / 2).max(1) };
+        self.set_selection(sel.start, (sel.start + len).min(self.len()));
+        true
+    }
+
+    /// Move the selection back or forward by its own length, keeping it
+    /// inside the sound. False if there's no selection.
+    pub fn shift_selection(&mut self, forward: bool) -> bool {
+        let sel = self.sel;
+        if sel.is_empty() {
+            return false;
+        }
+        let len = sel.len();
+        let start = if forward {
+            (sel.start + len).min(self.len().saturating_sub(len))
+        } else {
+            sel.start.saturating_sub(len)
+        };
+        self.set_selection(start, start + len);
+        true
+    }
+
     // ---- undo -------------------------------------------------------------
 
     fn snapshot(&self, label: &str) -> Snapshot {
@@ -246,33 +301,51 @@ impl Document {
         self.sel = Selection { start: at, end: at + clip.len() };
     }
 
-    /// Mix into the existing audio starting at the cursor.
+    /// Mix into the existing audio starting at the cursor, at full volume.
     pub fn mix_paste(&mut self, clip: &Audio, gain: f32) {
-        let clip = self.conform(clip);
         let at = self.cursor;
-        let end = at + clip.len();
-        self.checkpoint("Mix");
-        if end > self.len() {
-            let pad = Audio::silence(self.rate(), self.channels(), end - self.len());
-            let len = self.len();
-            self.audio.insert(len, &pad);
+        self.mix("Mix", clip, MixOptions { at, gain, fit_len: None });
+    }
+
+    /// What mixing `clip` would produce: the document range it changes
+    /// (which may run past the end, growing the sound) and the mixed audio
+    /// for that range. Used both to apply a mix and to preview it.
+    pub fn mix_result(&self, clip: &Audio, opts: MixOptions) -> (Range<usize>, Audio) {
+        let mut clip = self.conform(clip);
+        if let Some(n) = opts.fit_len {
+            clip = fit_length(&clip, n);
         }
+        let at = opts.at.min(self.len());
+        let end = at + clip.len();
+        let inside = end.min(self.len());
         let mut mixed: Vec<Vec<f32>> = vec![Vec::with_capacity(clip.len()); self.channels()];
-        self.audio.for_each_chunk(at..end, |_, c| {
+        self.audio.for_each_chunk(at..inside, |_, c| {
             for (dst, src) in mixed.iter_mut().zip(c) {
                 dst.extend_from_slice(src);
             }
         });
+        // Past the end of the sound the mix lands on silence.
+        for m in mixed.iter_mut() {
+            m.resize(clip.len(), 0.0);
+        }
         clip.for_each_chunk(0..clip.len(), |off, c| {
             for (dst, src) in mixed.iter_mut().zip(c) {
                 for (d, s) in dst[off..off + src.len()].iter_mut().zip(src.iter()) {
-                    *d += s * gain;
+                    *d += s * opts.gain;
                 }
             }
         });
-        let mixed = Audio::from_planar(self.rate(), mixed);
-        self.audio.splice(at..end, &mixed);
-        self.sel = Selection { start: at, end };
+        (at..end, Audio::from_planar(self.rate(), mixed))
+    }
+
+    /// Mix `clip` into the sound (undoable as `label`); the mixed range
+    /// becomes the selection.
+    pub fn mix(&mut self, label: &str, clip: &Audio, opts: MixOptions) {
+        let (range, mixed) = self.mix_result(clip, opts);
+        self.checkpoint(label);
+        let replace = range.start..range.end.min(self.len());
+        self.audio.splice(replace, &mixed);
+        self.sel = Selection { start: range.start, end: range.end };
     }
 
     pub fn insert_silence(&mut self, frames: usize) {
@@ -293,12 +366,158 @@ impl Document {
     }
 }
 
+/// How to mix the clipboard in (Edit > Mix).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixOptions {
+    /// Frame where the mix begins.
+    pub at: usize,
+    /// Linear gain for the clipboard; negative inverts it.
+    pub gain: f32,
+    /// Trim or loop the clipboard to exactly this many frames.
+    pub fit_len: Option<usize>,
+}
+
+/// `clip` trimmed, or looped end to end, to exactly `n` frames.
+fn fit_length(clip: &Audio, n: usize) -> Audio {
+    if clip.is_empty() || n == 0 {
+        return Audio::silence(clip.rate(), clip.channels(), n);
+    }
+    if clip.len() >= n {
+        return clip.slice(0..n);
+    }
+    let mut chans: Vec<Vec<f32>> = vec![Vec::with_capacity(n); clip.channels()];
+    while chans[0].len() < n {
+        let take = (n - chans[0].len()).min(clip.len());
+        clip.for_each_chunk(0..take, |_, c| {
+            for (dst, src) in chans.iter_mut().zip(c) {
+                dst.extend_from_slice(src);
+            }
+        });
+    }
+    Audio::from_planar(clip.rate(), chans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn ramp(rate: u32, n: usize, v: f32) -> Audio {
+        Audio::from_planar(rate, vec![vec![v; n], vec![v; n]])
+    }
+
+    #[test]
+    fn mix_adds_at_position_with_gain_and_grows_past_end() {
+        let mut d = Document::new(ramp(1000, 100, 0.25), None);
+        let clip = ramp(1000, 30, 0.5);
+        d.mix("Mix", &clip, MixOptions { at: 80, gain: 0.5, fit_len: None });
+        assert_eq!(d.len(), 110);
+        assert!((d.audio().sample(0, 79) - 0.25).abs() < 1e-6);
+        assert!((d.audio().sample(0, 85) - 0.5).abs() < 1e-6, "{}", d.audio().sample(0, 85));
+        // Past the old end: clip only.
+        assert!((d.audio().sample(1, 105) - 0.25).abs() < 1e-6);
+        assert_eq!(d.selection().range(), 80..110);
+        // Undo restores the original.
+        d.undo();
+        assert_eq!(d.len(), 100);
+    }
+
+    #[test]
+    fn mix_inverted_cancels_identical_audio() {
+        let mut d = Document::new(ramp(1000, 100, 0.3), None);
+        d.mix("Mix", &ramp(1000, 100, 0.3), MixOptions { at: 0, gain: -1.0, fit_len: None });
+        assert!((0..100).all(|i| d.audio().sample(0, i).abs() < 1e-6));
+    }
+
+    #[test]
+    fn fit_loops_short_and_trims_long_clips() {
+        let short = Audio::from_planar(1000, vec![vec![1.0, 2.0, 3.0]]);
+        let f = fit_length(&short, 7);
+        let got: Vec<f32> = (0..7).map(|i| f.sample(0, i)).collect();
+        assert_eq!(got, vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0]);
+        assert_eq!(fit_length(&short, 2).len(), 2);
+        let mut d = Document::new(ramp(1000, 100, 0.0), None);
+        d.mix("Mix", &ramp(1000, 10, 0.1), MixOptions { at: 20, gain: 1.0, fit_len: Some(50) });
+        assert_eq!(d.len(), 100);
+        assert_eq!(d.selection().range(), 20..70);
+        assert!((d.audio().sample(0, 65) - 0.1).abs() < 1e-6);
+        assert!(d.audio().sample(0, 75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mix_conforms_rate_and_channels() {
+        let mut d = Document::new(ramp(2000, 100, 0.0), None);
+        let mono_half_rate = Audio::from_planar(1000, vec![vec![0.5; 10]]);
+        d.mix("Mix", &mono_half_rate, MixOptions { at: 0, gain: 1.0, fit_len: None });
+        assert_eq!(d.selection().len(), 20);
+        assert_eq!(d.audio().channels(), 2);
+    }
+
     fn doc(n: usize) -> Document {
         Document::new(Audio::from_planar(1000, vec![(0..n).map(|i| i as f32).collect()]), None)
+    }
+
+    #[test]
+    fn extend_selection_grows_from_the_cursor_both_ways() {
+        let mut d = doc(1000);
+        d.select_none();
+        d.set_cursor(100);
+        d.select_none();
+        d.extend_selection(50);
+        assert_eq!((d.selection().range(), d.cursor()), (100..150, 150));
+        d.extend_selection(50);
+        assert_eq!(d.selection().range(), 100..200);
+        // Back past the anchor flips to the other side of it.
+        d.extend_selection(-150);
+        assert_eq!((d.selection().range(), d.cursor()), (50..100, 50));
+        // Clamped to the sound.
+        d.extend_selection(-500);
+        assert_eq!(d.selection().range(), 0..100);
+        d.set_cursor(990);
+        d.extend_selection(100);
+        assert_eq!(d.selection().range(), 990..1000);
+    }
+
+    #[test]
+    fn extend_from_the_other_edge_keeps_the_far_end() {
+        let mut d = doc(1000);
+        d.set_selection(200, 400);
+        d.set_cursor(200);
+        d.extend_selection(-50);
+        assert_eq!(d.selection().range(), 150..400);
+    }
+
+    #[test]
+    fn select_to_edges_halve_double_shift() {
+        let mut d = doc(1000);
+        d.set_cursor(300);
+        d.select_to_edge(true);
+        assert_eq!(d.selection().range(), 300..1000);
+        d.select_to_edge(false);
+        assert_eq!(d.selection().range(), 0..300);
+
+        d.set_selection(100, 300);
+        assert!(d.scale_selection(false));
+        assert_eq!(d.selection().range(), 100..200);
+        assert!(d.scale_selection(true));
+        assert_eq!(d.selection().range(), 100..300);
+        d.set_selection(800, 950);
+        assert!(d.scale_selection(true));
+        assert_eq!(d.selection().range(), 800..1000);
+
+        d.set_selection(100, 300);
+        assert!(d.shift_selection(true));
+        assert_eq!(d.selection().range(), 300..500);
+        assert!(d.shift_selection(false));
+        assert_eq!(d.selection().range(), 100..300);
+        assert!(d.shift_selection(false));
+        assert_eq!(d.selection().range(), 0..200);
+        d.set_selection(900, 1000);
+        assert!(d.shift_selection(true));
+        assert_eq!(d.selection().range(), 900..1000);
+
+        d.set_selection(5, 5);
+        assert!(!d.scale_selection(true));
+        assert!(!d.shift_selection(true));
     }
 
     #[test]

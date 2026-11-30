@@ -53,5 +53,8 @@ pub const TEXT_TO_SPEECH: Id = 1500;
 pub const GENERATOR_BASE: Id = 1510;
 pub const GENERATOR_LAST: Id = 1599;
 
+pub const REPEAT_EFFECT: Id = 1600;
+pub const REOPEN_EFFECT: Id = 1601;
+
 /// Effects occupy EFFECT_BASE + index into the registry.
 pub const EFFECT_BASE: Id = 5000;

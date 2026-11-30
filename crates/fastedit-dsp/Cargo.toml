@@ -7,3 +7,7 @@ license.workspace = true
 
 [dependencies]
 fastedit-core.workspace = true
+
+[build-dependencies]
+# Signalsmith Stretch (vendor/, MIT) through a small C ABI shim (cpp/).
+cc = "1"
