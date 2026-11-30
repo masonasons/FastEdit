@@ -11,12 +11,12 @@ checked); Linux is not built yet.
 
 | Crate | Path | What it is |
 |---|---|---|
-| `fastedit-core` | `crates/fastedit-core` | Audio storage (piece table of immutable planar `f32` blocks, so cut/paste/undo are O(pieces)), `Document` (markers, cursor, undo), file I/O (Symphonia decode; WAV save via hound), time formatting. No UI or device deps. |
+| `fastedit-core` | `crates/fastedit-core` | Audio storage (piece table of immutable planar `f32` blocks, so cut/paste/undo are O(pieces)), `Document` (markers, cursor, undo), file I/O (Symphonia decode with gapless on; save via `io::save(path, audio, SaveFormat)`: WAV via hound, FLAC via flacenc, MP3 via LAME (`mp3lame-encoder`, statically linked, LGPL), Ogg Vorbis via `vorbis_rs`; encoders in `encode.rs` stream in blocks), time formatting. No UI or device deps. |
 | `fastedit-dsp` | `crates/fastedit-dsp` | Effects. `Effect` / `Processor` traits in `lib.rs`, the registry and FastEdit's own effects in `effects.rs`, offline rendering in `render.rs`. |
 | `fastedit-dsp::fastplay` | `crates/fastedit-dsp/src/fastplay/` | Rust ports of **FastPlay**'s effects (the user's own player, source at `C:\stuff\fastplay`): `reverb.rs` (Simple FDN reverb), `efx.rs` (Advanced/EFX "Room Reverb"), `basic.rs` (echo, EQ, compressor, Auto Gain, Reduce Vocals, stereo width), `dsp.rs` (shared helpers). |
 | `fastedit-engine` | `crates/fastedit-engine` | Playback via cpal. UI thread → audio callback over a wait-free `rtrb` queue (`Cmd`); the callback never locks or allocates; retired objects come back through a garbage queue. `examples/play.rs` plays a file on the real device. |
 | `fastedit-speech` | `crates/fastedit-speech` | Speech/braille through **Prism** (`prismer` crate, statically linked). |
-| `fastedit` (app) | `app` | wxDragon (wxWidgets) UI. `state.rs` (App state, menus, transport, editing), `keys.rs` (keyboard model + menu dispatch), `settings.rs` (Settings model, ini persistence, Ctrl+Comma dialog), `effect_dialog.rs` (generic effect dialog with presets and live preview), `effects_menu.rs` (GoldWave-style Effect menu layout), `number.rs` (accessible number field), `dialogs.rs` (small forms, keyboard help). |
+| `fastedit` (app) | `app` | wxDragon (wxWidgets) UI. `state.rs` (App state, menus, transport, editing), `keys.rs` (keyboard model + menu dispatch), `settings.rs` (Settings model, ini persistence, Ctrl+Comma dialog), `effect_dialog.rs` (generic effect/generator dialog with presets and live preview), `effects_menu.rs` (GoldWave-style Effect menu layout), `generate.rs` (placing generated audio: insert / replace selection / mix, or a new sound), `tts.rs` (Tools > Text to Speech), `number.rs` (accessible number field), `dialogs.rs` (small forms, keyboard help). |
 
 ## Building (Windows)
 
@@ -61,7 +61,9 @@ checked); Linux is not built yet.
   just before it *and* `set_accessibility_label`. **Do not use spin controls**
   (`SpinCtrlDouble`): on Windows and macOS they're composite windows and the
   inner edit ends up unnamed. Use `number::NumberField` (plain edit; Up/Down
-  step, PageUp/PageDown ×10, value spoken).
+  step, PageUp/PageDown ×10, Ctrl+Up/Down a tenth of a step, Ctrl+Home/End
+  the normal range's ends; typed values may go out to the hard limits; value
+  spoken).
 - **Effects come from FastPlay first.** Before writing an effect, check whether
   FastPlay (`C:\stuff\fastplay\src`) has one and port it faithfully. GoldWave
   (installed at `C:\Program Files\GoldWave`, manual and `Language\en.lang`) is
@@ -86,11 +88,31 @@ checked); Linux is not built yet.
   follows) / `Offline` (whole selection, e.g. Reverse; no preview).
 - `latency()`: offline rendering primes and drops it so results stay aligned
   (Auto Gain lookahead, Reduce Vocals FFT). Preview just hears it late.
+- **Two ranges per number param:** `ParamKind::Number { min, max }` is the
+  normal range (arrow keys stop there); `.limits(lo, hi)` sets hard limits a
+  typed value may reach, for extreme results. Processors must stay finite and
+  in bounds anywhere within the hard limits (buffers sized for the hard max);
+  `render.rs`'s `extremes` tests render every param at both hard limits and
+  randomise live changes across them.
 - `presets()`: each preset holds one value per param, in `params()` order. The
   dialog shows a Preset list first; editing a value by hand flips it to Custom.
 - Effect ids are stable (they key the menu layout and remembered values).
   New effects must also be added to `app/src/effects_menu.rs`; its tests fail
   if an effect is missing or a menu mnemonic repeats.
+
+## Tools menu (generators)
+
+- Generators (`fastedit-dsp/src/generators.rs`: Tone, FM Synthesis) are
+  `Effect`s with `is_generator() == true` whose processors write a signal and
+  ignore their input. They reuse the effect dialog, which adds Length and,
+  when a sound is open, Placement. Preview swaps the engine's source for
+  silence of that length; closing the dialog calls `sync_engine()` to restore
+  the sound. With no sound open the result becomes a new 44.1 kHz stereo sound.
+- Text to Speech renders through Prism's `speak_to_memory` (OneCore and SAPI
+  on Windows), via `Speech::synth_backends` / `synth_info` / `synthesize`.
+  Prism's "No Speech" placeholder backend is hidden.
+  `cargo run -p fastedit-speech --example synth` lists voices and renders a
+  test sentence.
 
 ## Playback engine notes
 
@@ -105,16 +127,35 @@ checked); Linux is not built yet.
 
 ## Keyboard model (main window)
 
-F2/F3/F4 play keys 1–3 (configurable in Settings), F5/F6 and J/L hold to
-scan, K normal play, F7 pause, F8/Escape stop, Space pause/resume (plays from
-cursor when stopped), `[`/`]` set markers, Shift+←/→ nudge start marker,
-Ctrl+Shift+←/→ nudge finish marker, ←/→ move by zoom step, ↑/↓ change zoom
-step, Ctrl+←/→ jump to markers, Home/End, 1–6 speak info, Ctrl+Comma Settings,
-F1 keyboard help. Menus: File, Edit, Co&ntrol, View, Effe&cts, Options, Help.
+- **Every shortcut is editable** (Options > Keyboard Shortcuts, `keymap.rs` +
+  `keymap_dialog.rs`), saved to `keys.ini` beside `settings.ini`. Commands
+  have stable ids (`save`, `play1`, `scan_back`, `effect:<id>`,
+  `tool:<id>`, `tts`...). Presets: **GoldWave** (default; GoldWave.exe's
+  real defaults plus the user's own choices: Up/Down zoom, Space play/pause,
+  1–6 speech info, Ctrl+Comma Settings) and **Sound Forge** (from the user's
+  Sound Forge keyboard reference).
+- All keys are dispatched from the frame's char hook via the keymap. Menu
+  items show their keys in the label text ("Save (Ctrl+S)") but are **not**
+  wx accelerators, so a remapped key never fires its old command. New
+  commands go in `keymap::fixed()` (or appear automatically for effects and
+  generators); menu items must register their label with
+  `state::menu_label` so `relabel_menus` can add the keys.
+- Hold-to-scan works for whatever key is bound: key-up of the same key ends
+  it. `stop` passes the key through when nothing is playing (Escape).
+- The Settings "Space and Enter keys" option just rebinds Space/Enter in the
+  keymap.
+- GoldWave defaults: F2/F3/F4 play keys 1–3 (modes set in Settings), F5/F6
+  and J/L hold to scan, K normal play, F7 pause, F8/Escape stop, Space
+  play/pause, `[`/`]` set markers, Shift+←/→ and Ctrl+Shift+←/→ nudge the
+  markers, ←/→ move by step, ↑/↓ change step, Home/End go to the markers,
+  Ctrl+Home/End to the ends, 1–6 speak info, F1 keyboard help (generated from
+  the keymap).
+
+Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, Help.
 
 ## Roadmap / not done
 
 Linux build; checking the macOS app with VoiceOver; GPU waveform view for sighted collaborators;
 applying effects off the UI thread; system clipboard; FastPlay convolution
 and 3D audio (HRTF) ports; pitch/tempo; noise reduction; recording; multiple
-files; saving FLAC/MP3; keyboard remapping; effect preset saving.
+files; Opus saving; effect preset saving.

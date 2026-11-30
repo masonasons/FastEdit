@@ -12,11 +12,29 @@ use fastedit_dsp::{Ctx, Effect, ParamKind, Render, prepare_ctx};
 use wxdragon::prelude::*;
 
 use crate::dialogs::Form;
+use crate::generate::{NEW_CHANNELS, NEW_RATE, Placement};
 use crate::state::with;
 
 thread_local! {
     /// Last values used per effect, so dialogs reopen where you left them.
     static LAST: RefCell<HashMap<&'static str, Vec<f32>>> = RefCell::new(HashMap::new());
+    /// Last generator length (seconds), shared by all generators.
+    static GEN_SECONDS: std::cell::Cell<f64> = const { std::cell::Cell::new(2.0) };
+}
+
+/// What the dialog works on.
+enum Target<'a> {
+    /// Process `range` of `audio`.
+    Effect { audio: &'a Audio, range: Range<usize> },
+    /// Write a new signal at this format; the dialog adds Length and,
+    /// when a sound is open, Placement.
+    Generator { rate: u32, channels: usize, has_doc: bool, has_sel: bool },
+}
+
+/// A generator dialog's extra choices.
+struct GenChoice {
+    seconds: f64,
+    placement: Placement,
 }
 
 #[derive(Clone)]
@@ -67,8 +85,8 @@ pub fn run(effect: &'static dyn Effect) {
     let values = if effect.params().is_empty() {
         Vec::new()
     } else {
-        match show(frame, effect, &audio, range.clone()) {
-            Some(v) => v,
+        match show(frame, effect, Target::Effect { audio: &audio, range: range.clone() }) {
+            Some((v, _)) => v,
             None => {
                 with(|s| s.say("Cancelled"));
                 return;
@@ -76,6 +94,30 @@ pub fn run(effect: &'static dyn Effect) {
         }
     };
     apply(effect, &values, &audio, range);
+}
+
+/// Tools menu generators (tone, FM): dialog, then generate and place.
+pub fn run_generator(g: &'static dyn Effect) {
+    let Some((frame, rate, channels, has_doc, has_sel)) = with(|s| {
+        s.stop_for_edit();
+        match s.doc.as_ref() {
+            Some(d) => (s.frame, d.rate(), d.channels(), true, !d.selection().is_empty()),
+            None => (s.frame, NEW_RATE, NEW_CHANNELS, false, false),
+        }
+    }) else {
+        return;
+    };
+    let Some((values, Some(choice))) = show(frame, g, Target::Generator { rate, channels, has_doc, has_sel }) else {
+        with(|s| s.say("Cancelled"));
+        return;
+    };
+    let frames = (choice.seconds * rate as f64).round() as usize;
+    let audio = {
+        let _busy = BusyCursor::new(None);
+        fastedit_dsp::generate(g, &values, rate, channels, frames)
+    };
+    let name = g.plain_name().trim_end_matches("...").to_string();
+    crate::generate::place(&name, audio, choice.placement);
 }
 
 fn apply(effect: &dyn Effect, values: &[f32], audio: &Audio, range: Range<usize>) {
@@ -99,7 +141,7 @@ fn matching_preset(presets: &[fastedit_dsp::Preset], vals: &[f32]) -> Option<usi
     })
 }
 
-fn show(frame: Frame, effect: &'static dyn Effect, audio: &Audio, range: Range<usize>) -> Option<Vec<f32>> {
+fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Vec<f32>, Option<GenChoice>)> {
     let specs = effect.params();
     let initial = LAST
         .with(|l| l.borrow().get(effect.id()).cloned())
@@ -121,14 +163,33 @@ fn show(frame: Frame, effect: &'static dyn Effect, audio: &Audio, range: Range<u
         .map(|(p, &v)| {
             let label = if p.unit.is_empty() { p.name.to_string() } else { format!("{} ({})", p.name, p.unit) };
             match p.kind {
-                ParamKind::Number { min, max, step, digits } => {
-                    Control::Number(form.number(&label, min as f64, max as f64, v as f64, step as f64, digits))
-                }
+                ParamKind::Number { min, max, step, digits } => Control::Number(form.number_limited(
+                    &label,
+                    min as f64,
+                    max as f64,
+                    (p.limit_min as f64, p.limit_max as f64),
+                    v as f64,
+                    step as f64,
+                    digits,
+                )),
                 ParamKind::Choice(opts) => Control::Choice(form.choice(&label, opts, v as usize)),
                 ParamKind::Toggle => Control::Toggle(form.checkbox(&label, v >= 0.5)),
             }
         })
         .collect();
+
+    // Generators: how long, and where the result goes.
+    let gen_format = match &target {
+        Target::Generator { rate, channels, .. } => Some((*rate, *channels)),
+        Target::Effect { .. } => None,
+    };
+    let length = gen_format.map(|_| form.number("Length (seconds)", 0.01, 3600.0, GEN_SECONDS.with(|c| c.get()), 0.5, 3));
+    let placement = match &target {
+        Target::Generator { has_doc: true, has_sel, .. } => {
+            Some(form.choice("Placement", &Placement::LABELS, Placement::default_for(*has_sel)))
+        }
+        _ => None,
+    };
 
     let previewable = effect.render() != Render::Offline;
     let mut extra = Vec::new();
@@ -149,32 +210,48 @@ fn show(frame: Frame, effect: &'static dyn Effect, audio: &Audio, range: Range<u
         let controls = controls.clone();
         move || controls.iter().zip(specs).map(|(c, p)| p.clamp(c.value())).collect::<Vec<f32>>()
     };
-    let ctx: Rc<Ctx> = Rc::new(prepare_ctx(audio, range.clone()));
+    // Effects preview the selection; generators preview over silence of the
+    // chosen length (built when preview starts, so Length changes apply).
+    let effect_ctx: Option<(Rc<Ctx>, Range<usize>)> = match &target {
+        Target::Effect { audio, range } => Some((Rc::new(prepare_ctx(audio, range.clone())), range.clone())),
+        Target::Generator { .. } => None,
+    };
     let sent: Rc<RefCell<Vec<f32>>> = Rc::new(RefCell::new(initial.clone()));
 
     let start_preview = {
-        let (read, ctx, sent, range) = (read.clone(), ctx.clone(), sent.clone(), range.clone());
+        let (read, sent, effect_ctx, length) = (read.clone(), sent.clone(), effect_ctx.clone(), length.clone());
         move || {
             if !previewable {
                 return;
             }
             let vals = read();
             *sent.borrow_mut() = vals.clone();
+            // Generators: a silent source of the chosen length to write over.
+            let gen_source = match (gen_format, &length) {
+                (Some((rate, channels)), Some(len)) => {
+                    let frames = ((len.value() * rate as f64).round() as usize).max(1);
+                    Some(Audio::silence(rate, channels, frames))
+                }
+                _ => None,
+            };
+            let (ctx, range) = match (&effect_ctx, &gen_source) {
+                (Some((ctx, range)), _) => ((**ctx).clone(), range.clone()),
+                (None, Some(src)) => (prepare_ctx(src, 0..src.len()), 0..src.len()),
+                (None, None) => return,
+            };
             let proc = effect.create(&ctx, &vals);
-            let started = with(|s| match s.engine.as_mut() {
+            with(|s| match s.engine.as_mut() {
                 Some(en) => {
                     en.stop();
+                    if let Some(src) = gen_source {
+                        en.set_source(std::sync::Arc::new(src));
+                    }
                     en.set_processor(Some(proc));
                     en.set_params(&vals);
                     en.play(range.start, range.clone(), true);
-                    true
                 }
-                None => {
-                    s.say("No audio output device");
-                    false
-                }
+                None => s.say("No audio output device"),
             });
-            let _ = started;
         }
     };
     let stop_preview = || {
@@ -284,11 +361,24 @@ fn show(frame: Frame, effect: &'static dyn Effect, audio: &Audio, range: Range<u
             en.stop();
             en.set_processor(None);
         }
+        // A generator preview swapped the engine's source; give it the
+        // sound back.
+        if gen_format.is_some() {
+            s.sync_engine();
+        }
     });
-    if ok {
-        LAST.with(|l| l.borrow_mut().insert(effect.id(), vals.clone()));
-        Some(vals)
-    } else {
-        None
+    if !ok {
+        return None;
     }
+    LAST.with(|l| l.borrow_mut().insert(effect.id(), vals.clone()));
+    let generator = length.map(|len| {
+        let seconds = len.value();
+        GEN_SECONDS.with(|c| c.set(seconds));
+        let placement = placement
+            .and_then(|c| c.get_selection())
+            .and_then(|i| Placement::ALL.get(i as usize).copied())
+            .unwrap_or(Placement::Insert);
+        GenChoice { seconds, placement }
+    });
+    Some((vals, generator))
 }

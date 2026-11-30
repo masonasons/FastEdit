@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use fastedit_core::Document;
-use fastedit_core::io::WavFormat;
+use fastedit_core::io::SaveFormat;
 use fastedit_core::time::{self, DEFAULT_ZOOM, TimeFormat, ZOOM_LEVELS};
 use fastedit_engine::DeviceConfig;
 use wxdragon::prelude::*;
@@ -101,8 +101,6 @@ const TIME_FORMATS: [(TimeFormat, &str, &str); 3] = [
     (TimeFormat::Samples, "samples", "Samples"),
 ];
 
-const WAV_KEYS: [(WavFormat, &str); 3] =
-    [(WavFormat::Pcm16, "pcm16"), (WavFormat::Pcm24, "pcm24"), (WavFormat::Float32, "float32")];
 
 const BUFFERS_MS: [u32; 6] = [0, 5, 10, 20, 50, 100];
 const SCAN_SPEEDS: [f64; 5] = [2.0, 4.0, 8.0, 12.0, 16.0];
@@ -114,6 +112,9 @@ pub struct Settings {
     pub scan_speed: f64,
     pub roll_secs: f64,
     pub stop_moves_cursor: bool,
+    /// Off: Space pauses/resumes. On: Space plays/stops and Enter
+    /// pauses/resumes.
+    pub space_stops: bool,
     pub device: DeviceConfig,
     pub speech_enabled: bool,
     /// Prism backend name; `None` = automatic.
@@ -127,7 +128,7 @@ pub struct Settings {
     pub speak_on_pause: bool,
     pub time_format: TimeFormat,
     pub undo_limit: usize,
-    pub save_format: WavFormat,
+    pub save_format: SaveFormat,
     pub default_zoom: usize,
 }
 
@@ -138,6 +139,7 @@ impl Default for Settings {
             scan_speed: 4.0,
             roll_secs: 2.0,
             stop_moves_cursor: true,
+            space_stops: false,
             device: DeviceConfig::default(),
             speech_enabled: true,
             speech_backend: None,
@@ -147,7 +149,7 @@ impl Default for Settings {
             speak_on_pause: false,
             time_format: TimeFormat::Clock,
             undo_limit: 200,
-            save_format: WavFormat::Pcm24,
+            save_format: SaveFormat::default(),
             default_zoom: DEFAULT_ZOOM,
         }
     }
@@ -189,6 +191,7 @@ impl Settings {
                 "scan_speed" => s.scan_speed = v.parse().unwrap_or(s.scan_speed),
                 "roll_seconds" => s.roll_secs = v.parse().unwrap_or(s.roll_secs),
                 "stop_moves_cursor" => s.stop_moves_cursor = v == "true",
+                "space_stops" => s.space_stops = v == "true",
                 "audio_host" => s.device.host = opt(v),
                 "audio_device" => s.device.device = opt(v),
                 "buffer_ms" => s.device.buffer_ms = v.parse().unwrap_or(0),
@@ -205,8 +208,8 @@ impl Settings {
                 }
                 "undo_limit" => s.undo_limit = v.parse().unwrap_or(s.undo_limit),
                 "save_format" => {
-                    if let Some(w) = WAV_KEYS.iter().find(|w| w.1 == v) {
-                        s.save_format = w.0;
+                    if let Some(f) = SaveFormat::from_key(v) {
+                        s.save_format = f;
                     }
                 }
                 "default_zoom" => s.default_zoom = v.parse::<usize>().unwrap_or(DEFAULT_ZOOM).min(ZOOM_LEVELS.len() - 1),
@@ -220,11 +223,11 @@ impl Settings {
         let path = settings_path().ok_or_else(|| std::io::Error::other("no config directory"))?;
         std::fs::create_dir_all(path.parent().unwrap())?;
         let tf = TIME_FORMATS.iter().find(|t| t.0 == self.time_format).map_or("clock", |t| t.1);
-        let wf = WAV_KEYS.iter().find(|w| w.0 == self.save_format).map_or("pcm24", |w| w.1);
+        let wf = self.save_format.key();
         let text = format!(
             "# FastEdit settings\n\
              play1 = {}\nplay2 = {}\nplay3 = {}\n\
-             scan_speed = {}\nroll_seconds = {}\nstop_moves_cursor = {}\n\
+             scan_speed = {}\nroll_seconds = {}\nstop_moves_cursor = {}\nspace_stops = {}\n\
              audio_host = {}\naudio_device = {}\nbuffer_ms = {}\n\
              speech = {}\nspeech_backend = {}\nspeak_while_seeking = {}\nspeak_on_stop = {}\nspeak_marker_nudge = {}\nspeak_on_pause = {}\ntime_format = {tf}\n\
              undo_limit = {}\nsave_format = {wf}\ndefault_zoom = {}\n",
@@ -234,6 +237,7 @@ impl Settings {
             self.scan_speed,
             self.roll_secs,
             self.stop_moves_cursor,
+            self.space_stops,
             self.device.host.as_deref().unwrap_or(""),
             self.device.device.as_deref().unwrap_or(""),
             self.device.buffer_ms,
@@ -334,6 +338,15 @@ pub fn show() {
     );
     let roll = p.number("Pre-roll and post-roll length (seconds)", 0.1, 30.0, cur.roll_secs, 0.5, 1);
     let stop_moves = p.checkbox("Stopping moves the cursor to the playback position", cur.stop_moves_cursor);
+    let space_mode = p.choice(
+        "Space and Enter keys",
+        &[
+            "Space pauses and resumes".to_string(),
+            "Space plays and stops, Enter pauses and resumes".to_string(),
+        ],
+        // The keymap is the truth (Space/Enter can also be set there).
+        with(|s| s.keymap.space_stops()).unwrap_or(cur.space_stops) as usize,
+    );
     p.finish();
 
     // --- Audio device
@@ -397,9 +410,9 @@ pub fn show() {
     // --- Editing
     let p = Page::new(&book, "Editing");
     let undo = p.number("Undo levels", 1.0, 10000.0, cur.undo_limit as f64, 10.0, 0);
-    let wav_labels = strings(WavFormat::ALL.iter().map(|f| f.label()));
+    let fmt_labels: Vec<String> = SaveFormat::ALL.iter().map(|f| f.label()).collect();
     let save_fmt =
-        p.choice("Default save format", &wav_labels, WavFormat::ALL.iter().position(|f| *f == cur.save_format).unwrap_or(1));
+        p.choice("Default save format", &fmt_labels, SaveFormat::ALL.iter().position(|f| *f == cur.save_format).unwrap_or(1));
     let zoom_labels = strings(ZOOM_LEVELS.iter().map(|z| time::describe_step(*z)));
     let zoom = p.choice("Starting zoom step", &zoom_labels, cur.default_zoom);
     p.finish();
@@ -430,6 +443,7 @@ pub fn show() {
             scan_speed: SCAN_SPEEDS[sel(&scan)],
             roll_secs: roll.value(),
             stop_moves_cursor: stop_moves.is_checked(),
+            space_stops: sel(&space_mode) == 1,
             device: DeviceConfig {
                 host: host_i.checked_sub(1).and_then(|i| hosts.get(i)).map(|h| h.0.clone()),
                 device: dev_i.checked_sub(1).and_then(|i| devices.borrow().get(i).map(|d| d.0.clone())),
@@ -443,7 +457,7 @@ pub fn show() {
             speak_on_pause: speak_pause.is_checked(),
             time_format: TIME_FORMATS[sel(&tf)].0,
             undo_limit: undo.value().round().max(1.0) as usize,
-            save_format: WavFormat::ALL[sel(&save_fmt)],
+            save_format: SaveFormat::ALL[sel(&save_fmt)],
             default_zoom: sel(&zoom),
         };
         dlg.destroy();

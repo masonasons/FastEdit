@@ -37,6 +37,19 @@ impl Form {
         t
     }
 
+    /// A multi-line edit field. Enter adds a line; Tab moves on.
+    pub fn multiline(&self, label: &str, value: &str) -> TextCtrl {
+        self.label(label);
+        let t = TextCtrl::builder(&self.dlg)
+            .with_value(value)
+            .with_style(TextCtrlStyle::MultiLine)
+            .with_size(Size::new(420, 120))
+            .build();
+        t.set_accessibility_label(label);
+        self.grid.add(&t, 1, SizerFlag::Expand, 0);
+        t
+    }
+
     pub fn choice(&self, label: &str, options: &[&str], selected: usize) -> Choice {
         self.label(label);
         let c = Choice::builder(&self.dlg).with_choices(options.iter().map(|s| s.to_string()).collect()).build();
@@ -47,8 +60,23 @@ impl Form {
     }
 
     pub fn number(&self, label: &str, min: f64, max: f64, value: f64, step: f64, digits: u32) -> NumberField {
+        self.number_limited(label, min, max, (min, max), value, step, digits)
+    }
+
+    /// A number field accepting typed values out to `limits`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn number_limited(
+        &self,
+        label: &str,
+        min: f64,
+        max: f64,
+        limits: (f64, f64),
+        value: f64,
+        step: f64,
+        digits: u32,
+    ) -> NumberField {
         self.label(label);
-        let n = NumberField::new(&self.dlg, label, min, max, value, step, digits);
+        let n = NumberField::with_limits(&self.dlg, label, min, max, limits, value, step, digits);
         self.grid.add(&n.text, 1, SizerFlag::Expand, 0);
         n
     }
@@ -212,63 +240,49 @@ pub fn insert_silence() {
     }
 }
 
-const KEYS: &str = "\
-FastEdit keyboard commands
+/// Notes after the generated shortcut list in the keyboard help.
+const KEYS_NOTES: &str = "\
+Notes
+Play buttons 1 to 3 do whatever you choose for them in Settings.
+Hold the rewind and fast forward keys to scan; release to stop scanning.
+Stop passes the key through when nothing is playing.
+Change any shortcut in Options, Keyboard Shortcuts.
 
-Playback
-F2, F3, F4  Play buttons 1 to 3. By default: selection, from cursor, whole sound.
-    Choose what each one does in Settings (Control+Comma).
-Space  Pause or resume; when stopped, play from the cursor
-J, K, L  Hold J to rewind, K plays at normal speed, hold L to fast forward
-F5  Rewind: hold to scan backwards
-F6  Fast forward: hold to scan forwards
-F7  Pause or resume
-F8 or Escape  Stop; by default the cursor moves to where playback stopped
-
-Settings
-Control+Comma  Settings: play keys, audio device, speech, editing.
-    Control+Tab moves between the pages.
-
-Moving
-Left and Right arrows  Move by the zoom step (seeks while playing)
-Up arrow  Zoom in (smaller steps)
-Down arrow  Zoom out (larger steps)
-Home and End  Start and end of the sound
-Control+Left and Control+Right  Go to start or finish marker
-Control+G  Go to a typed time
-
-Selecting
-Left bracket  Set start marker at the cursor, or at the playback position while playing
-Right bracket  Set finish marker
-Shift+Left and Shift+Right  Move the start marker by the zoom step
-Control+Shift+Left and Control+Shift+Right  Move the finish marker by the zoom step
-Control+K  Type exact marker times
-Control+A  Select all
-Control+Shift+A  Select none
-
-Information
-1  Position
-2  Start marker
-3  Finish marker
-4  Selection length
-5  Sound information
-6  Peak level of the selection
-
-Editing
-Control+Z and Control+Y  Undo and redo
-Control+X, C, V  Cut, copy, paste at cursor
-Control+M  Mix clipboard in at the cursor
-Delete  Delete selection
-Control+T  Trim to selection
-Control+Shift+I  Insert silence
-
-Effect dialogs
-F4  Preview the effect on the selection (loops, follows changes live)
+Effect and generator dialogs
+F4  Preview (loops, follows changes live)
 F8  Stop preview
 Enter  Apply.  Escape  Cancel
 
+Number fields
+Up and Down arrows  One step.  Page Up and Page Down  Ten steps
+Control+Up and Control+Down  A tenth of a step
+Control+Home and Control+End  Bottom and top of the normal range
+Type a value beyond the normal range for more extreme settings
+
 Effects apply to the selection, or to the whole sound when nothing is selected.
 ";
+
+/// The keyboard help text, generated from the current keymap.
+fn keys_text() -> String {
+    let map = with(|s| s.keymap.clone()).unwrap_or_else(|| crate::keymap::Keymap::preset("goldwave"));
+    let mut out = String::from("FastEdit keyboard commands\n");
+    let mut category = "";
+    for c in crate::keymap::commands() {
+        let keys = map.keys(&c.id);
+        if keys.is_empty() {
+            continue;
+        }
+        if c.category != category {
+            category = c.category;
+            out.push_str(&format!("\n{category}\n"));
+        }
+        let spoken: Vec<String> = keys.iter().map(|k| k.spoken()).collect();
+        out.push_str(&format!("{}: {}\n", c.name, spoken.join(", ")));
+    }
+    out.push('\n');
+    out.push_str(KEYS_NOTES);
+    out
+}
 
 pub fn keys_help() {
     let Some(f) = frame() else { return };
@@ -276,7 +290,7 @@ pub fn keys_help() {
         .with_style(DialogStyle::DefaultDialogStyle | DialogStyle::ResizeBorder)
         .build();
     let text = TextCtrl::builder(&dlg)
-        .with_value(&KEYS.replace('\n', "\r\n"))
+        .with_value(&keys_text().replace('\n', "\r\n"))
         .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly)
         .with_size(Size::new(560, 420))
         .build();

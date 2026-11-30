@@ -283,7 +283,8 @@ impl Document {
         self.sel = Selection { start: at, end: at + frames };
     }
 
-    fn conform(&self, clip: &Audio) -> Audio {
+    /// `clip` converted to this document's channel count and sample rate.
+    pub fn conform(&self, clip: &Audio) -> Audio {
         let mut c = clip.with_channels(self.channels());
         if c.rate() != self.rate() {
             c = c.resampled(self.rate());

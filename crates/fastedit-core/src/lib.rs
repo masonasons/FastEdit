@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod document;
+mod encode;
 pub mod io;
 pub mod time;
 

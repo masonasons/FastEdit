@@ -16,7 +16,8 @@
 //! gliding position, and the low/high cut filters run all the time and fade in and out instead of
 //! switching (so turning one on does not start it from stale state).
 
-use super::dsp::{self, Biquad, BiquadType, Smoother};
+use super::dsp::{self, Smoother};
+use crate::biquad::{Coefs, Shape, State};
 use crate::{Category, Ctx, Effect, ParamSpec, Preset, Processor, Render};
 
 pub const LINES: usize = 16;
@@ -56,6 +57,13 @@ const SCALE_WET: f32 = 3.0;
 const SCALE_DRY: f32 = 2.0;
 /// The high cut's frequency while it is off (FastPlay's "off" setting).
 const HIGH_CUT_OFF_HZ: f32 = 20000.0;
+/// Hard limits beyond FastPlay's ranges. Room size: -2 is a 0.1 s decay, 1.04 about 24 s (1.07 would never
+/// decay). Damping past 1.25 changes nothing. The pre-delay buffer is sized for its limit.
+const ROOM_MIN: f32 = -2.0;
+const ROOM_MAX: f32 = 1.04;
+const DAMPING_MAX: f32 = 1.2;
+const WIDTH_MAX: f32 = 2.0;
+const PRE_DELAY_LIMIT_MS: f32 = 2000.0;
 
 fn scaled(rate: i32, value: i32) -> i32 {
     ((value as f64 * rate as f64 / 48000.0) as i32).max(1)
@@ -88,21 +96,21 @@ fn hadamard16(v: &mut [f32; LINES]) {
 /// The engine's settings (FastPlay's ReverbParams).
 #[derive(Debug, Clone, Copy)]
 pub struct ReverbParams {
-    /// 0 .. 1: the decay time, from about 0.6 s to 11 s.
+    /// 0 .. 1: the decay time, from about 0.6 s to 11 s (hard limits -2 .. 1.04: 0.1 s to 24 s).
     pub room_size: f32,
-    /// 0 .. 1: how much faster high frequencies die away.
+    /// 0 .. 1 (up to 1.2): how much faster high frequencies die away.
     pub damping: f32,
     /// Wet gain (scaled by 3, so 1/3 is unity).
     pub wet: f32,
     /// Dry pass-through (scaled by 2; 0 when used as a send effect).
     pub dry: f32,
-    /// 0 .. 1: stereo width of the tail.
+    /// 0 .. 1 (up to 2, wider than the speakers): stereo width of the tail.
     pub width: f32,
     /// 0 sums the input to mono; above 0 keeps (and widens) its stereo image.
     pub input_width: f32,
     /// Infinite hold: no decay, no damping, no new input.
     pub freeze: bool,
-    /// 0 .. 250.
+    /// 0 .. 250 (up to 2000).
     pub pre_delay_ms: f32,
     /// High pass on the wet signal, 0 = off.
     pub low_cut_hz: f32,
@@ -124,6 +132,27 @@ impl Default for ReverbParams {
             low_cut_hz: 0.0,
             high_cut_hz: 0.0,
         }
+    }
+}
+
+/// The wet signal's low or high cut: an RBJ biquad (as FastPlay's) in double precision. The "off" low cut sits
+/// at 1 Hz, where a single precision filter has a pole outside the unit circle at 44.1 kHz and slowly blows up.
+#[derive(Clone, Copy, Default)]
+struct Cut {
+    c: Coefs,
+    s: State,
+}
+
+impl Cut {
+    fn set(&mut self, shape: Shape, freq: f32, rate: f32) {
+        self.c = Coefs::new(shape, rate as f64, freq as f64, 0.707);
+    }
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        self.s.tick(&self.c, x)
+    }
+    fn reset(&mut self) {
+        self.s = State::default();
     }
 }
 
@@ -182,8 +211,8 @@ pub struct Fdn {
     silent_frames: i32,    // input frames since the last non-silent one
     quiet_frames: i32,     // output frames since the tail was last above the idle threshold
     settle_frames: i32,    // longest path from input to output (diffusers + longest line), in frames
-    low_cut: [Biquad; 2],
-    high_cut: [Biquad; 2],
+    low_cut: [Cut; 2],
+    high_cut: [Cut; 2],
     low_on: Smoother,  // 0..1 fade between the unfiltered and low cut wet signal
     high_on: Smoother, // likewise for the high cut
     wet1: Smoother,
@@ -229,7 +258,7 @@ impl Fdn {
         let diffusion_r: usize = diff_r.iter().map(|d| d.buf.len()).sum();
         let settle_frames =
             diffusion_l.max(diffusion_r) as i32 + (lines[LINES - 1].length + mod_depth) as i32 + 2;
-        let pre_size = next_pow2((0.25 * rate as f32) as i32 + 8);
+        let pre_size = next_pow2((PRE_DELAY_LIMIT_MS * 0.001 * rate as f32) as i32 + 8);
         let mut r = Fdn {
             rate,
             p: ReverbParams::default(),
@@ -248,8 +277,8 @@ impl Fdn {
             silent_frames: 0,
             quiet_frames: 0,
             settle_frames,
-            low_cut: [Biquad::default(); 2],
-            high_cut: [Biquad::default(); 2],
+            low_cut: [Cut::default(); 2],
+            high_cut: [Cut::default(); 2],
             low_on: Smoother::new(0.0),
             high_on: Smoother::new(0.0),
             wet1: Smoother::new(0.0),
@@ -309,13 +338,13 @@ impl Fdn {
     /// new place (0 jumps). Realtime safe.
     pub fn set_params(&mut self, p: &ReverbParams, ramp: i32) {
         let mut p = *p;
-        p.room_size = dsp::clampf(p.room_size, 0.0, 1.0);
-        p.damping = dsp::clampf(p.damping, 0.0, 1.0);
-        p.width = dsp::clampf(p.width, 0.0, 1.0);
+        p.room_size = dsp::clampf(p.room_size, ROOM_MIN, ROOM_MAX);
+        p.damping = dsp::clampf(p.damping, 0.0, DAMPING_MAX);
+        p.width = dsp::clampf(p.width, 0.0, WIDTH_MAX);
         p.input_width = p.input_width.max(0.0);
         p.wet = p.wet.max(0.0);
         p.dry = p.dry.max(0.0);
-        p.pre_delay_ms = dsp::clampf(p.pre_delay_ms, 0.0, 250.0);
+        p.pre_delay_ms = dsp::clampf(p.pre_delay_ms, 0.0, PRE_DELAY_LIMIT_MS);
         self.p = p;
         self.update_derived(ramp);
     }
@@ -352,8 +381,8 @@ impl Fdn {
         let low = if p.low_cut_hz > 0.0 { p.low_cut_hz } else { 0.0 };
         let high = if p.high_cut_hz > 0.0 { p.high_cut_hz } else { HIGH_CUT_OFF_HZ };
         for c in 0..2 {
-            self.low_cut[c].set(BiquadType::HighPass, low, 0.707, 0.0, fs);
-            self.high_cut[c].set(BiquadType::LowPass, high, 0.707, 0.0, fs);
+            self.low_cut[c].set(Shape::HighPass, low, fs);
+            self.high_cut[c].set(Shape::LowPass, high, fs);
         }
         self.low_on.set_target(if p.low_cut_hz > 0.0 { 1.0 } else { 0.0 }, gain_ramp);
         self.high_on.set_target(if p.high_cut_hz > 0.0 { 1.0 } else { 0.0 }, gain_ramp);
@@ -500,16 +529,18 @@ const LEVEL: usize = 7;
 const NPARAMS: usize = 8;
 
 // Ranges, defaults and steps as FastPlay's parameter table. "Reverb level" is the presets' own wet level,
-// which FastPlay keeps with the preset rather than as a control.
+// which FastPlay keeps with the preset rather than as a control. The hard limits go further.
 static PARAMS: [ParamSpec; NPARAMS] = [
     ParamSpec::number("mix", "Wet/dry mix", "%", 0.0, 100.0, 30.0, 5.0, 0),
-    ParamSpec::number("room", "Room size", "%", 0.0, 100.0, 50.0, 5.0, 0),
-    ParamSpec::number("damping", "Damping", "%", 0.0, 100.0, 25.0, 5.0, 0),
-    ParamSpec::number("width", "Stereo width", "%", 0.0, 100.0, 100.0, 10.0, 0),
-    ParamSpec::number("pre_delay", "Pre-delay", "ms", 0.0, 250.0, 0.0, 5.0, 0),
-    ParamSpec::number("low_cut", "Low cut, 0 is off", "Hz", 0.0, 1000.0, 0.0, 20.0, 0),
-    ParamSpec::number("high_cut", "High cut, 20000 is off", "Hz", 1000.0, 20000.0, 20000.0, 1000.0, 0),
-    ParamSpec::number("level", "Reverb level", "%", 0.0, 200.0, 100.0, 5.0, 0),
+    ParamSpec::number("room", "Room size", "%", 0.0, 100.0, 50.0, 5.0, 0).limits(ROOM_MIN * 100.0, ROOM_MAX * 100.0),
+    ParamSpec::number("damping", "Damping", "%", 0.0, 100.0, 25.0, 5.0, 0).limits(0.0, DAMPING_MAX * 100.0),
+    ParamSpec::number("width", "Stereo width", "%", 0.0, 100.0, 100.0, 10.0, 0).limits(0.0, WIDTH_MAX * 100.0),
+    ParamSpec::number("pre_delay", "Pre-delay", "ms", 0.0, 250.0, 0.0, 5.0, 0).limits(0.0, PRE_DELAY_LIMIT_MS),
+    ParamSpec::number("low_cut", "Low cut, 0 is off", "Hz", 0.0, 1000.0, 0.0, 20.0, 0).limits(0.0, 20000.0),
+    // Not above 20000, which means off.
+    ParamSpec::number("high_cut", "High cut, 20000 is off", "Hz", 1000.0, 20000.0, 20000.0, 1000.0, 0)
+        .limits(20.0, HIGH_CUT_OFF_HZ),
+    ParamSpec::number("level", "Reverb level", "%", 0.0, 200.0, 100.0, 5.0, 0).limits(0.0, 1000.0),
 ];
 
 macro_rules! room {
@@ -676,8 +707,9 @@ impl Effect for Reverb {
         &PRESETS
     }
     fn render(&self) -> Render {
-        // Room size 100% decays 60 dB in about 11 s; leave room for a loud input to fall below the floor.
-        Render::Tail(20.0)
+        // Room size 104% (the hard limit) decays 60 dB in about 24 s, after up to 2 s of pre-delay; leave
+        // room for a loud input to fall below the floor.
+        Render::Tail(50.0)
     }
     fn create(&self, ctx: &Ctx, params: &[f32]) -> Box<dyn Processor> {
         let rate = ctx.rate.round().max(1.0) as i32;

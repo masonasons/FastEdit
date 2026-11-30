@@ -8,3 +8,10 @@ license.workspace = true
 [dependencies]
 hound = "3.5"
 symphonia = { version = "0.5", features = ["all"] }
+# Encoders for Save As. flacenc is pure Rust; LAME and aoTuV libvorbis are
+# built from source by their -sys crates (cc-rs, so they follow +crt-static).
+# (flacenc's `par` is unused: encode.rs encodes frames on its own threads so it
+# can stream them to disk; vorbis_rs's RNG feature is replaced by our own serial.)
+flacenc = { version = "0.5.1", default-features = false }
+mp3lame-encoder = "0.3"
+vorbis_rs = { version = "0.5.6", default-features = false }

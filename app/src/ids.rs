@@ -7,6 +7,7 @@ pub const OPEN: Id = 1002;
 pub const SAVE: Id = 1003;
 pub const SAVE_AS: Id = 1004;
 pub const SAVE_SELECTION_AS: Id = 1005;
+pub const CLOSE: Id = 1006;
 pub const EXIT: Id = 1009;
 
 pub const UNDO: Id = 1101;
@@ -41,9 +42,16 @@ pub const ZOOM_IN: Id = 1310;
 pub const ZOOM_OUT: Id = 1311;
 
 pub const SETTINGS: Id = 1350;
+pub const KEYMAP: Id = 1351;
 
 pub const KEYS_HELP: Id = 1401;
 pub const ABOUT: Id = 1402;
+
+/// Tools menu: text to speech; generators occupy GENERATOR_BASE + index
+/// into `fastedit_dsp::generators()`.
+pub const TEXT_TO_SPEECH: Id = 1500;
+pub const GENERATOR_BASE: Id = 1510;
+pub const GENERATOR_LAST: Id = 1599;
 
 /// Effects occupy EFFECT_BASE + index into the registry.
 pub const EFFECT_BASE: Id = 5000;

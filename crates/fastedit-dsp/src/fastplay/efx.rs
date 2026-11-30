@@ -74,6 +74,27 @@ const TAIL_GAIN_UNDIFFUSED: f32 = 0.8; // times TAIL_GAIN at diffusion 0
 // Modulation depth 1 swings the pitch of the tail this much either way (0.3 %, about 5 cents).
 const MOD_PITCH: f64 = 0.003;
 const MOD_MAX_SECONDS: f64 = MOD_PITCH * 4.0 / (2.0 * PI); // the excursion at the longest period
+
+// ---- hard limits ---------------------------------------------------------------------------------------------
+// FastEdit lets typed values go past the EFX ranges; every buffer is sized for these.
+const DENSITY_MAX: f32 = 8.0; // twice the size of the largest EFX room
+const SIZE_MAX: f32 = 2.0; // size_scale(DENSITY_MAX)
+const DECAY_MIN: f32 = 0.05;
+const DECAY_MAX: f32 = 30.0;
+const HF_RATIO_MIN: f32 = 0.05;
+const HF_RATIO_MAX: f32 = 5.0;
+const REFLECTIONS_GAIN_MAX: f32 = 16.0; // +24 dB
+const LATE_GAIN_MAX: f32 = 32.0; // +30 dB
+const REFLECTIONS_DELAY_MAX: f32 = 2.0; // s
+const LATE_DELAY_MAX: f32 = 1.0; // s
+const ECHO_TIME_MIN: f32 = 0.01; // s
+const ECHO_TIME_MAX: f32 = 2.0; // s
+const ECHO_DEPTH_MAX: f32 = 2.0;
+const MOD_TIME_MIN: f32 = 0.01; // s
+const MOD_TIME_MAX: f32 = 20.0; // s
+const MOD_DEPTH_MAX: f32 = 10.0;
+// The excursion at the deepest, slowest modulation (the lines' own length caps it further).
+const MOD_LIMIT_SECONDS: f64 = MOD_PITCH * MOD_DEPTH_MAX as f64 * MOD_TIME_MAX as f64 / (2.0 * PI);
 // The tail's own treble loss at 8 kHz (in 1 / decay seconds), on top of decay_hf_ratio.
 const TREBLE_PER_SECOND: f64 = 0.22;
 // Left and right leave with a correlation of 0.5, like a diffuse field on two speakers.
@@ -180,24 +201,25 @@ fn output_mix(pan: &[f32; 3], level: f32, width_mix: f32) -> [f32; 4] {
 /// The EFX reverb's settings (FastPlay's EfxReverbParams).
 #[derive(Debug, Clone, Copy)]
 pub struct EfxReverbParams {
-    pub density: f32,                // 0 .. 1
+    // EFX ranges, then (in brackets) FastEdit's hard limits where they go further.
+    pub density: f32,                // 0 .. 1 [8]
     pub diffusion: f32,              // 0 .. 1
     pub gain: f32,                   // 0 .. 1
     pub gain_hf: f32,                // 0 .. 1
     pub gain_lf: f32,                // 0 .. 1
-    pub decay_time: f32,             // 0.1 .. 20 s
-    pub decay_hf_ratio: f32,         // 0.1 .. 2
+    pub decay_time: f32,             // 0.1 .. 20 s [0.05 .. 30]
+    pub decay_hf_ratio: f32,         // 0.1 .. 2 [0.05 .. 5]
     pub decay_lf_ratio: f32,         // 0.1 .. 2
-    pub reflections_gain: f32,       // 0 .. 3.16
-    pub reflections_delay: f32,      // 0 .. 0.3 s
+    pub reflections_gain: f32,       // 0 .. 3.16 [16]
+    pub reflections_delay: f32,      // 0 .. 0.3 s [2]
     pub reflections_pan: [f32; 3],   //
-    pub late_reverb_gain: f32,       // 0 .. 10
-    pub late_reverb_delay: f32,      // 0 .. 0.1 s
+    pub late_reverb_gain: f32,       // 0 .. 10 [32]
+    pub late_reverb_delay: f32,      // 0 .. 0.1 s [1]
     pub late_reverb_pan: [f32; 3],   //
-    pub echo_time: f32,              // 0.075 .. 0.25 s
-    pub echo_depth: f32,             // 0 .. 1
-    pub modulation_time: f32,        // 0.04 .. 4 s
-    pub modulation_depth: f32,       // 0 .. 1
+    pub echo_time: f32,              // 0.075 .. 0.25 s [0.01 .. 2]
+    pub echo_depth: f32,             // 0 .. 1 [2]
+    pub modulation_time: f32,        // 0.04 .. 4 s [0.01 .. 20]
+    pub modulation_depth: f32,       // 0 .. 1 [10]
     pub air_absorption_gain_hf: f32, // 0.892 .. 1
     pub hf_reference: f32,           // 1000 .. 20000 Hz
     pub lf_reference: f32,           // 20 .. 1000 Hz
@@ -444,7 +466,8 @@ impl EfxReverb {
     pub fn new(sample_rate: i32) -> Self {
         let rate = sample_rate.max(1);
         let ms = rate as f64 / 1000.0;
-        let mod_max = (MOD_MAX_SECONDS * rate as f64) as i32 + 2;
+        let size = SIZE_MAX as f64;
+        let mod_max = (MOD_LIMIT_SECONDS * rate as f64) as i32 + 2;
         let mut r = EfxReverb {
             rate,
             p: EfxReverbParams::default(),
@@ -456,25 +479,32 @@ impl EfxReverb {
             shelf_lf: Biquad::default(),
             use_hf_shelf: false,
             use_lf_shelf: false,
-            input: Delay::new(((300.0 + 100.0 + TAP_MS[TAPS - 1] as f64) * ms) as i32 + 4),
+            input: Delay::new(
+                (((REFLECTIONS_DELAY_MAX + LATE_DELAY_MAX) as f64 * 1000.0 + TAP_MS[TAPS - 1] as f64 * size) * ms) as i32
+                    + 4,
+            ),
             tap_delay: [Len::default(); TAPS],
-            er_diff: std::array::from_fn(|k| std::array::from_fn(|j| Allpass::new((TAP_DIFF_MS[k][j] as f64 * ms) as i32 + 2))),
+            er_diff: std::array::from_fn(|k| {
+                std::array::from_fn(|j| Allpass::new((TAP_DIFF_MS[k][j] as f64 * size * ms) as i32 + 2))
+            }),
             er_gen: std::array::from_fn(|g| {
-                std::array::from_fn(|k| Delay::new(((GEN_FIXED_MS + GEN_MS[g][k]) as f64 * ms) as i32 + 2))
+                std::array::from_fn(|k| Delay::new(((GEN_FIXED_MS as f64 + GEN_MS[g][k] as f64 * size) * ms) as i32 + 2))
             }),
             er_len: [[Len::default(); TAPS]; 2],
             er_gen_gain: [[0.0; TAPS]; 2],
             late_delay: Len::default(),
-            echo: Delay::new((0.25 * rate as f64) as i32 + 2),
+            echo: Delay::new((ECHO_TIME_MAX as f64 * rate as f64) as i32 + 2),
             echo_len: Len::default(),
             echo_fb: 0.0,
             echo_mix: 0.0,
             echo_norm: 1.0,
-            diff: std::array::from_fn(|i| Allpass::new((DIFF_MS[i] as f64 * ms) as i32 + 2)),
-            onset: Delay::new((ONSET_MS[0][1].max(TAIL_START_MS) as f64 * ms) as i32 + 2),
+            diff: std::array::from_fn(|i| Allpass::new((DIFF_MS[i] as f64 * size * ms) as i32 + 2)),
+            onset: Delay::new((ONSET_MS[0][1].max(TAIL_START_MS) as f64 * size * ms) as i32 + 2),
             onset_len: [Len::default(); 2],
             tail_start: Len::default(),
-            lines: std::array::from_fn(|i| Line::new((LINE_TUNING[i] as f64 * rate as f64 / 48000.0) as i32 + mod_max + 2)),
+            lines: std::array::from_fn(|i| {
+                Line::new((LINE_TUNING[i] as f64 * rate as f64 / 48000.0 * size) as i32 + mod_max + 2)
+            }),
             mix: [[0.0; LINES]; LINES],
             inject_gain: [0.0; LINES],
             tail_gain: 0.0,
@@ -559,22 +589,22 @@ impl EfxReverb {
     /// to their new values (0 jumps). Realtime safe.
     pub fn set_params(&mut self, input: &EfxReverbParams, ramp: i32) {
         let mut p = *input;
-        p.density = dsp::clampf(p.density, 0.0, 1.0);
+        p.density = dsp::clampf(p.density, 0.0, DENSITY_MAX);
         p.diffusion = dsp::clampf(p.diffusion, 0.0, 1.0);
         p.gain = dsp::clampf(p.gain, 0.0, 1.0);
         p.gain_hf = dsp::clampf(p.gain_hf, 0.0, 1.0);
         p.gain_lf = dsp::clampf(p.gain_lf, 0.0, 1.0);
-        p.decay_time = dsp::clampf(p.decay_time, 0.1, 20.0);
-        p.decay_hf_ratio = dsp::clampf(p.decay_hf_ratio, 0.1, 2.0);
+        p.decay_time = dsp::clampf(p.decay_time, DECAY_MIN, DECAY_MAX);
+        p.decay_hf_ratio = dsp::clampf(p.decay_hf_ratio, HF_RATIO_MIN, HF_RATIO_MAX);
         p.decay_lf_ratio = dsp::clampf(p.decay_lf_ratio, 0.1, 2.0);
-        p.reflections_gain = dsp::clampf(p.reflections_gain, 0.0, 3.16);
-        p.reflections_delay = dsp::clampf(p.reflections_delay, 0.0, 0.3);
-        p.late_reverb_gain = dsp::clampf(p.late_reverb_gain, 0.0, 10.0);
-        p.late_reverb_delay = dsp::clampf(p.late_reverb_delay, 0.0, 0.1);
-        p.echo_time = dsp::clampf(p.echo_time, 0.075, 0.25);
-        p.echo_depth = dsp::clampf(p.echo_depth, 0.0, 1.0);
-        p.modulation_time = dsp::clampf(p.modulation_time, 0.04, 4.0);
-        p.modulation_depth = dsp::clampf(p.modulation_depth, 0.0, 1.0);
+        p.reflections_gain = dsp::clampf(p.reflections_gain, 0.0, REFLECTIONS_GAIN_MAX);
+        p.reflections_delay = dsp::clampf(p.reflections_delay, 0.0, REFLECTIONS_DELAY_MAX);
+        p.late_reverb_gain = dsp::clampf(p.late_reverb_gain, 0.0, LATE_GAIN_MAX);
+        p.late_reverb_delay = dsp::clampf(p.late_reverb_delay, 0.0, LATE_DELAY_MAX);
+        p.echo_time = dsp::clampf(p.echo_time, ECHO_TIME_MIN, ECHO_TIME_MAX);
+        p.echo_depth = dsp::clampf(p.echo_depth, 0.0, ECHO_DEPTH_MAX);
+        p.modulation_time = dsp::clampf(p.modulation_time, MOD_TIME_MIN, MOD_TIME_MAX);
+        p.modulation_depth = dsp::clampf(p.modulation_depth, 0.0, MOD_DEPTH_MAX);
         p.air_absorption_gain_hf = dsp::clampf(p.air_absorption_gain_hf, 0.892, 1.0);
         p.hf_reference = dsp::clampf(p.hf_reference, 1000.0, 20000.0);
         p.lf_reference = dsp::clampf(p.lf_reference, 20.0, 1000.0);
@@ -663,6 +693,7 @@ impl EfxReverb {
         let t_lf = t_mid * p.decay_lf_ratio as f64;
         let w_hf = 2.0 * PI * hf_ref as f64 / rate_i as f64;
         let mod_max = (MOD_MAX_SECONDS * rate_i as f64) as i32;
+        let mod_limit = (MOD_LIMIT_SECONDS * rate_i as f64) as i32;
         let mut mean_len = 0.0f64;
         self.lf_on = (p.decay_lf_ratio - 1.0).abs() > 1e-4;
         let mut shortest = 1 << 30;
@@ -699,8 +730,11 @@ impl EfxReverb {
             l.lf_a1 = ((k - 1.0) / (1.0 + k)) as f32;
         }
         mean_len /= LINES as f64;
-        let depth = (p.modulation_depth as f64 * MOD_PITCH * p.modulation_time as f64 * rate_i as f64 / (2.0 * PI))
-            .min(mod_max.min(shortest - 4) as f64);
+        let depth = p.modulation_depth as f64 * MOD_PITCH * p.modulation_time as f64 * rate_i as f64 / (2.0 * PI);
+        // FastPlay's cap (whole samples) up to its own deepest setting, exactly as there; past that the excess
+        // carries on from it, continuously, up to what the lines hold.
+        let depth = depth.min(mod_max as f64) + (depth - MOD_MAX_SECONDS * rate_i as f64).max(0.0);
+        let depth = depth.min(mod_limit.min(shortest - 4) as f64);
         self.mod_depth.set_target(depth as f32, ramp);
         let step = 2.0 * PI / (p.modulation_time as f64 * rate_i as f64);
         self.mod_step_sin = step.sin() as f32;
@@ -947,22 +981,26 @@ const NPARAMS: usize = 15;
 
 // The first nine are FastPlay's controls, with its ranges, defaults (the Generic environment) and steps.
 // The rest are EFX settings FastPlay takes from the chosen environment without a control; they are
-// parameters here so the environments can set them.
+// parameters here so the environments can set them. The hard limits go past the EFX ranges (not for mix,
+// diffusion, whose blend has no meaning past 0..100%, or HF gain, already floored at -60 dB).
 static PARAMS: [ParamSpec; NPARAMS] = [
     ParamSpec::number("mix", "Wet/dry mix", "%", 0.0, 100.0, 30.0, 5.0, 0),
-    ParamSpec::number("decay", "Decay time", "s", 0.1, 20.0, 1.49, 0.1, 2),
-    ParamSpec::number("hf_ratio", "High frequency decay ratio", "", 0.1, 2.0, 0.83, 0.05, 2),
-    ParamSpec::number("density", "Density", "%", 0.0, 100.0, 100.0, 5.0, 2),
+    ParamSpec::number("decay", "Decay time", "s", 0.1, 20.0, 1.49, 0.1, 2).limits(DECAY_MIN, DECAY_MAX),
+    ParamSpec::number("hf_ratio", "High frequency decay ratio", "", 0.1, 2.0, 0.83, 0.05, 2)
+        .limits(HF_RATIO_MIN, HF_RATIO_MAX),
+    ParamSpec::number("density", "Density", "%", 0.0, 100.0, 100.0, 5.0, 2).limits(0.0, DENSITY_MAX * 100.0),
     ParamSpec::number("diffusion", "Diffusion", "%", 0.0, 100.0, 100.0, 5.0, 0),
-    ParamSpec::number("reflections", "Reflections level", "dB", -60.0, 10.0, -26.0, 1.0, 1),
-    ParamSpec::number("late", "Tail level", "dB", -60.0, 20.0, 2.0, 1.0, 1),
-    ParamSpec::number("reflections_delay", "Reflections delay", "ms", 0.0, 300.0, 7.0, 5.0, 0),
-    ParamSpec::number("late_delay", "Tail delay", "ms", 0.0, 100.0, 11.0, 5.0, 0),
+    ParamSpec::number("reflections", "Reflections level", "dB", -60.0, 10.0, -26.0, 1.0, 1).limits(-120.0, 24.0),
+    ParamSpec::number("late", "Tail level", "dB", -60.0, 20.0, 2.0, 1.0, 1).limits(-120.0, 30.0),
+    ParamSpec::number("reflections_delay", "Reflections delay", "ms", 0.0, 300.0, 7.0, 5.0, 0)
+        .limits(0.0, REFLECTIONS_DELAY_MAX * 1000.0),
+    ParamSpec::number("late_delay", "Tail delay", "ms", 0.0, 100.0, 11.0, 5.0, 0).limits(0.0, LATE_DELAY_MAX * 1000.0),
     ParamSpec::number("hf_gain", "High frequency gain", "dB", -60.0, 0.0, -1.0, 0.5, 1),
-    ParamSpec::number("echo_time", "Echo time", "ms", 75.0, 250.0, 250.0, 5.0, 0),
-    ParamSpec::number("echo_depth", "Echo depth", "%", 0.0, 100.0, 0.0, 5.0, 0),
-    ParamSpec::number("mod_time", "Modulation time", "s", 0.04, 4.0, 0.25, 0.01, 2),
-    ParamSpec::number("mod_depth", "Modulation depth", "%", 0.0, 100.0, 0.0, 5.0, 1),
+    ParamSpec::number("echo_time", "Echo time", "ms", 75.0, 250.0, 250.0, 5.0, 0)
+        .limits(ECHO_TIME_MIN * 1000.0, ECHO_TIME_MAX * 1000.0),
+    ParamSpec::number("echo_depth", "Echo depth", "%", 0.0, 100.0, 0.0, 5.0, 0).limits(0.0, ECHO_DEPTH_MAX * 100.0),
+    ParamSpec::number("mod_time", "Modulation time", "s", 0.04, 4.0, 0.25, 0.01, 2).limits(MOD_TIME_MIN, MOD_TIME_MAX),
+    ParamSpec::number("mod_depth", "Modulation depth", "%", 0.0, 100.0, 0.0, 5.0, 1).limits(0.0, MOD_DEPTH_MAX * 100.0),
     ParamSpec::toggle("hf_limit", "Limit high frequency decay by air absorption", true),
 ];
 
@@ -1135,9 +1173,9 @@ impl Effect for RoomReverb {
         &PRESETS
     }
     fn render(&self) -> Render {
-        // The longest decay is 20 s to -60 dB, after up to 0.4 s of delay; give a loud input time to fall
-        // below the render's floor.
-        Render::Tail(35.0)
+        // The longest decay (the hard limit) is 30 s to -60 dB, after up to 3 s of delay; give a loud input
+        // time to fall below the render's floor.
+        Render::Tail(60.0)
     }
     fn create(&self, ctx: &Ctx, params: &[f32]) -> Box<dyn Processor> {
         let rate = ctx.rate.round().max(1.0) as i32;

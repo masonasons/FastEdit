@@ -9,9 +9,11 @@ mod biquad;
 mod effects;
 /// Ports of FastPlay's effects (C:\stuff\fastplay\src).
 mod fastplay;
+mod generators;
 mod render;
 
 pub use effects::registry;
+pub use generators::{generate, generators};
 pub use render::{Rendered, apply, prepare_ctx};
 
 /// What kind of control a parameter gets in its dialog.
@@ -34,6 +36,12 @@ pub struct ParamSpec {
     pub unit: &'static str,
     pub kind: ParamKind,
     pub default: f32,
+    /// Hard limits for numbers. `ParamKind::Number`'s min/max is the normal
+    /// range (arrow keys stop at its ends); a value typed in may go as far
+    /// as these, for more extreme results. Processors must stay finite and
+    /// in bounds anywhere within them.
+    pub limit_min: f32,
+    pub limit_max: f32,
 }
 
 impl ParamSpec {
@@ -47,18 +55,42 @@ impl ParamSpec {
         step: f32,
         digits: u32,
     ) -> Self {
-        Self { id, name, unit, kind: ParamKind::Number { min, max, step, digits }, default }
+        Self {
+            id,
+            name,
+            unit,
+            kind: ParamKind::Number { min, max, step, digits },
+            default,
+            limit_min: min,
+            limit_max: max,
+        }
+    }
+    /// Allow typed values beyond the normal range, up to these hard limits.
+    pub const fn limits(mut self, lo: f32, hi: f32) -> Self {
+        self.limit_min = lo;
+        self.limit_max = hi;
+        self
     }
     pub const fn choice(id: &'static str, name: &'static str, options: &'static [&'static str], default: usize) -> Self {
-        Self { id, name, unit: "", kind: ParamKind::Choice(options), default: default as f32 }
+        Self { id, name, unit: "", kind: ParamKind::Choice(options), default: default as f32, limit_min: 0.0, limit_max: 0.0 }
     }
     pub const fn toggle(id: &'static str, name: &'static str, default: bool) -> Self {
-        Self { id, name, unit: "", kind: ParamKind::Toggle, default: if default { 1.0 } else { 0.0 } }
+        Self {
+            id,
+            name,
+            unit: "",
+            kind: ParamKind::Toggle,
+            default: if default { 1.0 } else { 0.0 },
+            limit_min: 0.0,
+            limit_max: 1.0,
+        }
     }
 
+    /// Clamp to the hard limits (not the normal range).
     pub fn clamp(&self, v: f32) -> f32 {
+        let v = if v.is_finite() { v } else { self.default };
         match self.kind {
-            ParamKind::Number { min, max, .. } => v.clamp(min, max),
+            ParamKind::Number { .. } => v.clamp(self.limit_min, self.limit_max),
             ParamKind::Choice(o) => v.round().clamp(0.0, (o.len() - 1) as f32),
             ParamKind::Toggle => {
                 if v >= 0.5 {
@@ -81,6 +113,8 @@ pub enum Category {
     Distortion,
     Channel,
     Special,
+    /// Generators (Tools menu): they write a signal rather than change one.
+    Generate,
 }
 
 impl Category {
@@ -104,6 +138,7 @@ impl Category {
             Category::Distortion => "Dis&tortion",
             Category::Channel => "&Channels",
             Category::Special => "&Special",
+            Category::Generate => "&Generate",
         }
     }
 }
@@ -168,6 +203,11 @@ pub trait Effect: Sync {
     /// Presets for the dialog's Preset list. Empty means no list.
     fn presets(&self) -> &'static [Preset] {
         &[]
+    }
+    /// Generators write a new signal (ignoring their input); see
+    /// [`generators`]. Their dialog adds Length and Placement.
+    fn is_generator(&self) -> bool {
+        false
     }
     fn render(&self) -> Render {
         Render::InPlace

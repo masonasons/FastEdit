@@ -187,6 +187,9 @@ pub enum BiquadType {
 }
 
 /// RBJ biquad, transposed direct form II. Coefficients computed in double.
+///
+/// Single precision: keep it well above a few hertz. A 1 Hz low or high pass gets a pole outside the unit
+/// circle at 44.1 kHz and slowly blows up; use `crate::biquad` (all double) for filters that may go that low.
 #[derive(Debug, Clone, Copy)]
 pub struct Biquad {
     b0: f32,

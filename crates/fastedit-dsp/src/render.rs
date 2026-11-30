@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use fastedit_core::{Audio, AudioBuilder};
 
-use crate::{Ctx, Effect, Render};
+use crate::{Ctx, Effect, ParamKind, Render};
 
 const BLOCK: usize = 4096;
 /// Tail samples quieter than this are trimmed (≈ -96 dBFS).
@@ -85,6 +85,16 @@ pub fn apply(effect: &dyn Effect, params: &[f32], audio: &Audio, range: Range<us
 
     // Render the tail with silent input, then trim it to where it decays.
     let tail_max = (tail_secs * audio.rate() as f32) as usize;
+    // Give up once it has been silent for a second plus every delay the
+    // effect is set to (in ms), so a long echo's repeats are still waited for.
+    let delays: f32 = effect
+        .params()
+        .iter()
+        .zip(params)
+        .filter(|(p, _)| p.unit == "ms" && matches!(p.kind, ParamKind::Number { .. }))
+        .map(|(p, &v)| p.clamp(v).max(0.0) * 0.001)
+        .sum();
+    let quiet_limit = ((1.0 + delays.min(tail_secs)) * audio.rate() as f32) as usize;
     let mut tail: Vec<Vec<f32>> = vec![Vec::with_capacity(tail_max.min(1 << 20)); nch];
     let mut done = 0;
     let mut last_loud = 0;
@@ -104,8 +114,7 @@ pub fn apply(effect: &dyn Effect, params: &[f32], audio: &Audio, range: Range<us
             tail[ch].extend_from_slice(b);
         }
         done += n;
-        // Stop once a whole second has been silent.
-        if !block_loud && done - last_loud > audio.rate() as usize {
+        if !block_loud && done - last_loud > quiet_limit {
             break;
         }
     }
@@ -208,5 +217,208 @@ mod tests {
         let e = registry().iter().find(|e| e.id() == "reverse").unwrap();
         let r = apply(*e, &[], &a, 0..3);
         assert_eq!(r.audio.sample(0, 0), 3.0);
+    }
+
+    /// An echo longer than the selection plus a second still gets its
+    /// repeats: the tail waits out the delay before deciding it's silent.
+    #[test]
+    fn long_echo_delay_reaches_the_tail() {
+        let rate = 8000;
+        // A quarter of a second of tone at 8 kHz.
+        let s: Vec<f32> = (0..rate / 4).map(|i| (i as f32 * 0.03).sin() * 0.5).collect();
+        let a = Audio::from_planar(rate as u32, vec![s.clone(), s]);
+        let e = registry().iter().find(|e| e.id() == "echo").unwrap();
+        let mut p = e.defaults();
+        p[0] = 5000.0; // 5 s, past the normal range
+        let r = apply(*e, &p, &a, 0..a.len());
+        let at = 5 * rate;
+        assert!(r.audio.len() >= at + rate / 4, "tail ends at {}", r.audio.len());
+        let repeat = r.audio.peak(at..at + rate / 4)[0];
+        assert!(repeat > 0.1, "repeat at 5 s only {repeat}");
+    }
+}
+
+/// Typed values may go as far as each parameter's hard limits: every effect
+/// and generator must stay finite and sane anywhere within them.
+#[cfg(test)]
+mod extremes {
+    use fastedit_core::Audio;
+
+    use super::apply;
+    use crate::{Ctx, Effect, ParamKind, generate, generators, registry};
+
+    const RATE: u32 = 44100;
+    /// About 0.3 s.
+    const FRAMES: usize = 13_230;
+    /// No output sample may reach this.
+    const SANE: f32 = 1000.0;
+
+    /// xorshift32: deterministic, no dependencies.
+    struct Rng(u32);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+        /// Uniform in [0, 1).
+        fn unit(&mut self) -> f32 {
+            (self.next() >> 8) as f32 / (1u32 << 24) as f32
+        }
+    }
+
+    /// Input sample: a centred 220 Hz sine at half scale plus a little noise
+    /// that differs between channels.
+    fn input_sample(rng: &mut Rng, frame: usize) -> f32 {
+        let t = frame as f32 / RATE as f32;
+        (std::f32::consts::TAU * 220.0 * t).sin() * 0.5 + (rng.unit() * 2.0 - 1.0) * 0.1
+    }
+
+    fn input(channels: usize) -> Audio {
+        let mut rng = Rng(0x2545_F491);
+        let chans = (0..channels).map(|_| (0..FRAMES).map(|i| input_sample(&mut rng, i)).collect()).collect();
+        Audio::from_planar(RATE, chans)
+    }
+
+    /// Index and hard limits of every number parameter.
+    fn numbers(e: &dyn Effect) -> Vec<(usize, f32, f32)> {
+        e.params()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p.kind, ParamKind::Number { .. }))
+            .map(|(i, p)| (i, p.limit_min, p.limit_max))
+            .collect()
+    }
+
+    fn all() -> impl Iterator<Item = &'static &'static dyn Effect> {
+        registry().iter().chain(generators())
+    }
+
+    fn check(audio: &Audio, what: &str) {
+        let mut bad = None;
+        audio.for_each_chunk(0..audio.len(), |off, chans| {
+            for (ch, b) in chans.iter().enumerate() {
+                if bad.is_some() {
+                    return;
+                }
+                if let Some(i) = b.iter().position(|s| !(s.is_finite() && s.abs() < SANE)) {
+                    bad = Some((ch, off + i, b[i]));
+                }
+            }
+        });
+        if let Some((ch, frame, s)) = bad {
+            panic!("{what}: channel {ch}, frame {frame}: {s}");
+        }
+    }
+
+    #[test]
+    fn limits_contain_the_normal_range_defaults_and_presets() {
+        for e in all() {
+            for p in e.params() {
+                if let ParamKind::Number { min, max, .. } = p.kind {
+                    assert!(
+                        p.limit_min <= min && min <= p.default && p.default <= max && max <= p.limit_max,
+                        "{} {}",
+                        e.id(),
+                        p.id
+                    );
+                }
+            }
+            for preset in e.presets() {
+                for (v, p) in preset.values.iter().zip(e.params()) {
+                    assert_eq!(p.clamp(*v), *v, "{} preset {}: {}", e.id(), preset.name, p.id);
+                }
+            }
+        }
+    }
+
+    /// Each number parameter at its hard minimum and then its maximum, the
+    /// others at their defaults, rendered offline in stereo and in mono.
+    #[test]
+    fn every_number_param_at_its_hard_limits() {
+        for channels in [2, 1] {
+            let source = input(channels);
+            for e in registry() {
+                for (i, lo, hi) in numbers(*e) {
+                    for v in [lo, hi] {
+                        let mut params = e.defaults();
+                        params[i] = v;
+                        let what = format!("{} {} = {v}, {channels} ch", e.id(), e.params()[i].id);
+                        let out = apply(*e, &params, &source, 0..FRAMES);
+                        assert!(out.audio.len() >= FRAMES, "{what}: too short");
+                        assert_eq!(out.audio.channels(), channels, "{what}");
+                        check(&out.audio, &what);
+                    }
+                }
+            }
+            for g in generators() {
+                for (i, lo, hi) in numbers(*g) {
+                    for v in [lo, hi] {
+                        let mut params = g.defaults();
+                        params[i] = v;
+                        let what = format!("{} {} = {v}, {channels} ch", g.id(), g.params()[i].id);
+                        let out = generate(*g, &params, RATE, channels, FRAMES);
+                        assert_eq!(out.len(), FRAMES, "{what}");
+                        check(&out, &what);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Random values anywhere within the hard limits (often at an end),
+    /// one set per block.
+    fn random_values(e: &dyn Effect, rng: &mut Rng) -> Vec<f32> {
+        e.params()
+            .iter()
+            .map(|p| match p.kind {
+                ParamKind::Number { .. } => match rng.next() % 5 {
+                    0 => p.limit_min,
+                    1 => p.limit_max,
+                    2 => p.default,
+                    _ => p.limit_min + (p.limit_max - p.limit_min) * rng.unit(),
+                },
+                ParamKind::Choice(o) => (rng.next() as usize % o.len()) as f32,
+                ParamKind::Toggle => (rng.next() & 1) as f32,
+            })
+            .collect()
+    }
+
+    /// Live preview: parameters jump around the hard limits between blocks of
+    /// uneven sizes, on the processor itself. The output stays finite.
+    #[test]
+    fn live_changes_across_hard_limits_stay_finite() {
+        const BLOCKS: [usize; 8] = [1, 37, 64, 65, 500, 4096, 2999, 13];
+        let total = RATE as usize * 2;
+        for e in all() {
+            for channels in [1, 2] {
+                let mut rng = Rng(0x9E37_79B9 ^ channels as u32);
+                let ctx = Ctx { rate: RATE as f32, channels, range_len: total as u64, peak: vec![0.6; channels] };
+                let mut proc = e.create(&ctx, &e.defaults());
+                proc.reset();
+                let mut bufs = vec![vec![0.0f32; 4096]; channels];
+                let (mut done, mut k) = (0, 0);
+                while done < total {
+                    let n = BLOCKS[k % BLOCKS.len()].min(total - done);
+                    k += 1;
+                    for b in bufs.iter_mut() {
+                        for (j, s) in b[..n].iter_mut().enumerate() {
+                            *s = input_sample(&mut rng, done + j);
+                        }
+                    }
+                    let vals = random_values(*e, &mut rng);
+                    proc.set_params(&vals);
+                    let mut refs: Vec<&mut [f32]> = bufs.iter_mut().map(|b| &mut b[..n]).collect();
+                    proc.process(done as u64, &mut refs);
+                    for (ch, b) in bufs.iter().enumerate() {
+                        if let Some(s) = b[..n].iter().find(|s| !s.is_finite()) {
+                            panic!("{}: {channels} ch, channel {ch}, block at {done}: {s} after {vals:?}", e.id());
+                        }
+                    }
+                    done += n;
+                }
+            }
+        }
     }
 }

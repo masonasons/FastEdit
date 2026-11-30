@@ -12,11 +12,15 @@
 mod dialogs;
 mod effect_dialog;
 mod effects_menu;
+mod generate;
 mod ids;
+mod keymap;
+mod keymap_dialog;
 mod keys;
 mod number;
 mod settings;
 mod state;
+mod tts;
 
 use wxdragon::prelude::*;
 

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fastedit_core::io::{self, WavFormat};
+use fastedit_core::io::{self, SaveFormat};
 use fastedit_core::time::{self, ZOOM_LEVELS};
 use fastedit_core::{Audio, Document};
 use fastedit_engine::{Engine, State as PlayState};
@@ -21,6 +21,8 @@ pub struct App {
     pub engine: Option<Engine>,
     pub speech: Speech,
     pub settings: Settings,
+    /// Keyboard shortcuts (Options > Keyboard Shortcuts).
+    pub keymap: crate::keymap::Keymap,
     pub zoom: usize,
     pub clipboard: Option<Audio>,
     scan: Option<Scan>,
@@ -28,7 +30,7 @@ pub struct App {
     /// the region last given to the engine, so marker changes can follow.
     play_sel: Option<std::ops::Range<usize>>,
     /// Format of the last save this session (starts from the setting).
-    pub save_format: WavFormat,
+    pub save_format: SaveFormat,
     _timer: Option<Timer<Frame>>,
 }
 
@@ -43,7 +45,7 @@ thread_local! {
 }
 
 /// Run `f` with the application state. Returns `None` if the state is
-/// already borrowed (a re-entrant event during a modal loop) â€” callers that
+/// already borrowed (a re-entrant event during a modal loop) Ã¢â‚¬â€ callers that
 /// show dialogs must release the state first.
 pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
@@ -87,6 +89,7 @@ pub fn build_ui(frame: Frame) {
         clipboard: None,
         scan: None,
         play_sel: None,
+        keymap: crate::keymap::Keymap::load(settings.space_stops),
         save_format: settings.save_format,
         settings,
         _timer: Some(timer),
@@ -145,68 +148,104 @@ pub fn build_ui(frame: Frame) {
     }
 }
 
+thread_local! {
+    /// Each menu item's label without its shortcut, so labels can be
+    /// rewritten whenever the keymap changes.
+    static MENU_LABELS: RefCell<Vec<(Id, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Record `base` as the label of menu item `id` and return it. The keymap's
+/// shortcuts are added by [`App::relabel_menus`].
+pub fn menu_label(id: Id, base: &str) -> String {
+    MENU_LABELS.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.iter_mut().find(|(i, _)| *i == id) {
+            Some(e) => e.1 = base.to_string(),
+            None => m.push((id, base.to_string())),
+        }
+    });
+    base.to_string()
+}
+
 fn build_menus() -> MenuBar {
+    let l = menu_label;
     let file = Menu::builder()
-        .append_item(ids::NEW, "&New...\tCtrl+N", "Create a new, empty sound")
-        .append_item(ids::OPEN, "&Open...\tCtrl+O", "Open an audio file")
+        .append_item(ids::NEW, &l(ids::NEW, "&New..."), "Create a new, empty sound")
+        .append_item(ids::OPEN, &l(ids::OPEN, "&Open..."), "Open an audio file")
         .append_separator()
-        .append_item(ids::SAVE, "&Save\tCtrl+S", "Save the sound")
-        .append_item(ids::SAVE_AS, "Save &As...\tCtrl+Shift+S", "Save the sound under a new name")
-        .append_item(ids::SAVE_SELECTION_AS, "Save Se&lection As...", "Save just the selection to a file")
+        .append_item(ids::SAVE, &l(ids::SAVE, "&Save"), "Save the sound")
+        .append_item(ids::SAVE_AS, &l(ids::SAVE_AS, "Save &As..."), "Save the sound under a new name")
+        .append_item(ids::SAVE_SELECTION_AS, &l(ids::SAVE_SELECTION_AS, "Save Se&lection As..."), "Save just the selection to a file")
         .append_separator()
-        .append_item(ids::EXIT, "E&xit\tAlt+F4", "Quit FastEdit")
+        .append_item(ids::CLOSE, &l(ids::CLOSE, "&Close"), "Close the sound")
+        .append_separator()
+        .append_item(ids::EXIT, &l(ids::EXIT, "E&xit"), "Quit FastEdit")
         .build();
     let edit = Menu::builder()
-        .append_item(ids::UNDO, "&Undo\tCtrl+Z", "")
-        .append_item(ids::REDO, "&Redo\tCtrl+Y", "")
+        .append_item(ids::UNDO, &l(ids::UNDO, "&Undo"), "")
+        .append_item(ids::REDO, &l(ids::REDO, "&Redo"), "")
         .append_separator()
-        .append_item(ids::CUT, "Cu&t\tCtrl+X", "Cut the selection")
-        .append_item(ids::COPY, "&Copy\tCtrl+C", "Copy the selection")
-        .append_item(ids::PASTE, "&Paste\tCtrl+V", "Insert the clipboard at the cursor")
-        .append_item(ids::MIX_PASTE, "&Mix\tCtrl+M", "Mix the clipboard into the sound at the cursor")
-        .append_item(ids::DELETE, "&Delete\tDel", "Delete the selection")
-        .append_item(ids::TRIM, "T&rim to Selection\tCtrl+T", "Keep only the selection")
+        .append_item(ids::CUT, &l(ids::CUT, "Cu&t"), "Cut the selection")
+        .append_item(ids::COPY, &l(ids::COPY, "&Copy"), "Copy the selection")
+        .append_item(ids::PASTE, &l(ids::PASTE, "&Paste"), "Insert the clipboard at the cursor")
+        .append_item(ids::MIX_PASTE, &l(ids::MIX_PASTE, "&Mix"), "Mix the clipboard into the sound at the cursor")
+        .append_item(ids::DELETE, &l(ids::DELETE, "&Delete"), "Delete the selection")
+        .append_item(ids::TRIM, &l(ids::TRIM, "T&rim to Selection"), "Keep only the selection")
         .append_separator()
-        .append_item(ids::SELECT_ALL, "Select &All\tCtrl+A", "")
-        .append_item(ids::SELECT_NONE, "Select &None\tCtrl+Shift+A", "")
-        .append_item(ids::MARK_START, "Set &Start Marker ([)", "Set the start marker at the cursor or playback position")
-        .append_item(ids::MARK_END, "Set &Finish Marker (])", "Set the finish marker at the cursor or playback position")
-        .append_item(ids::SET_MARKERS, "Set Mar&kers...\tCtrl+K", "Type exact start and finish times")
+        .append_item(ids::SELECT_ALL, &l(ids::SELECT_ALL, "Select &All"), "")
+        .append_item(ids::SELECT_NONE, &l(ids::SELECT_NONE, "Select &None"), "")
+        .append_item(ids::MARK_START, &l(ids::MARK_START, "Set &Start Marker"), "Set the start marker at the cursor or playback position")
+        .append_item(ids::MARK_END, &l(ids::MARK_END, "Set &Finish Marker"), "Set the finish marker at the cursor or playback position")
+        .append_item(ids::SET_MARKERS, &l(ids::SET_MARKERS, "Set Mar&kers..."), "Type exact start and finish times")
         .append_separator()
-        .append_item(ids::INSERT_SILENCE, "&Insert Silence...\tCtrl+Shift+I", "Insert silence at the cursor")
+        .append_item(ids::INSERT_SILENCE, &l(ids::INSERT_SILENCE, "&Insert Silence..."), "Insert silence at the cursor")
         .build();
     let control = Menu::builder()
-        // Labels are filled in from Settings by `update_play_labels`.
-        .append_item(ids::PLAY1, "Play &1\tF2", "Play button 1; set what it does in Settings")
-        .append_item(ids::PLAY2, "Play &2\tF3", "Play button 2; set what it does in Settings")
-        .append_item(ids::PLAY3, "Play &3\tF4", "Play button 3; set what it does in Settings")
+        // Play labels are filled in from Settings by `update_play_labels`.
+        .append_item(ids::PLAY1, &l(ids::PLAY1, "Play &1"), "Play button 1; set what it does in Settings")
+        .append_item(ids::PLAY2, &l(ids::PLAY2, "Play &2"), "Play button 2; set what it does in Settings")
+        .append_item(ids::PLAY3, &l(ids::PLAY3, "Play &3"), "Play button 3; set what it does in Settings")
         .append_separator()
-        .append_item(ids::PAUSE, "&Pause\tF7", "Pause or resume playback")
-        .append_item(ids::STOP, "S&top (Escape)\tF8", "Stop playback")
+        .append_item(ids::PAUSE, &l(ids::PAUSE, "&Pause"), "Pause or resume playback")
+        .append_item(ids::STOP, &l(ids::STOP, "S&top"), "Stop playback")
         .append_separator()
-        .append_item(ids::GOTO, "&Go To...\tCtrl+G", "Move the cursor to a typed time")
+        .append_item(ids::GOTO, &l(ids::GOTO, "&Go To..."), "Move the cursor to a typed time")
         .build();
     let view = Menu::builder()
-        .append_item(ids::ZOOM_IN, "Zoom &In (Up Arrow)", "Smaller seek steps")
-        .append_item(ids::ZOOM_OUT, "Zoom &Out (Down Arrow)", "Larger seek steps")
+        .append_item(ids::ZOOM_IN, &l(ids::ZOOM_IN, "Zoom &In"), "Smaller seek steps")
+        .append_item(ids::ZOOM_OUT, &l(ids::ZOOM_OUT, "Zoom &Out"), "Larger seek steps")
         .append_separator()
-        .append_item(ids::SPEAK_POSITION, "Speak &Position (1)", "")
-        .append_item(ids::SPEAK_START, "Speak &Start Marker (2)", "")
-        .append_item(ids::SPEAK_END, "Speak &Finish Marker (3)", "")
-        .append_item(ids::SPEAK_LENGTH, "Speak Selection &Length (4)", "")
-        .append_item(ids::SPEAK_INFO, "Speak Sound &Information (5)", "")
-        .append_item(ids::SPEAK_PEAK, "Speak Selection Pea&k Level (6)", "")
+        .append_item(ids::SPEAK_POSITION, &l(ids::SPEAK_POSITION, "Speak &Position"), "")
+        .append_item(ids::SPEAK_START, &l(ids::SPEAK_START, "Speak &Start Marker"), "")
+        .append_item(ids::SPEAK_END, &l(ids::SPEAK_END, "Speak &Finish Marker"), "")
+        .append_item(ids::SPEAK_LENGTH, &l(ids::SPEAK_LENGTH, "Speak Selection &Length"), "")
+        .append_item(ids::SPEAK_INFO, &l(ids::SPEAK_INFO, "Speak Sound &Information"), "")
+        .append_item(ids::SPEAK_PEAK, &l(ids::SPEAK_PEAK, "Speak Selection Pea&k Level"), "")
         .build();
 
     let effects = crate::effects_menu::build();
 
+    // Tools: generators (Sound Forge style), then text to speech.
+    let tools = Menu::builder().build();
+    for (i, g) in fastedit_dsp::generators().iter().enumerate() {
+        let id = ids::GENERATOR_BASE + i as i32;
+        tools.append(id, &l(id, g.name()), "", ItemKind::Normal);
+    }
+    tools.append(
+        ids::TEXT_TO_SPEECH,
+        &l(ids::TEXT_TO_SPEECH, "Text to &Speech..."),
+        "Render typed text with a system voice",
+        ItemKind::Normal,
+    );
+
     let options = Menu::builder()
-        .append_item(ids::SETTINGS, "&Settings... (Ctrl+Comma)", "Play keys, audio device, speech and editing options")
+        .append_item(ids::SETTINGS, &l(ids::SETTINGS, "&Settings..."), "Play keys, audio device, speech and editing options")
+        .append_item(ids::KEYMAP, &l(ids::KEYMAP, "&Keyboard Shortcuts..."), "Change any shortcut, or load the GoldWave or Sound Forge layout")
         .build();
 
     let help = Menu::builder()
-        .append_item(ids::KEYS_HELP, "&Keyboard Commands\tF1", "")
-        .append_item(ids::ABOUT, "&About FastEdit", "")
+        .append_item(ids::KEYS_HELP, &l(ids::KEYS_HELP, "&Keyboard Commands"), "")
+        .append_item(ids::ABOUT, &l(ids::ABOUT, "&About FastEdit"), "")
         .build();
 
     MenuBar::builder()
@@ -215,6 +254,7 @@ fn build_menus() -> MenuBar {
         .append(control, "Co&ntrol")
         .append(view, "&View")
         .append(effects, "Effe&cts")
+        .append(tools, "&Tools")
         .append(options, "&Options")
         .append(help, "&Help")
         .build()
@@ -224,12 +264,33 @@ impl App {
     /// Show each play key's configured action in the Control menu, so the
     /// screen reader reads e.g. "Play: Loop selection F2".
     pub fn update_play_labels(&self) {
-        let Some(bar) = self.frame.get_menu_bar() else { return };
-        for (i, (id, key)) in [(ids::PLAY1, "F2"), (ids::PLAY2, "F3"), (ids::PLAY3, "F4")].into_iter().enumerate() {
-            if let Some(item) = bar.find_item(id) {
-                item.set_label(&format!("Play &{}: {}\t{key}", i + 1, self.settings.play[i].label()));
-            }
+        for (i, id) in [ids::PLAY1, ids::PLAY2, ids::PLAY3].into_iter().enumerate() {
+            menu_label(id, &format!("Play &{}: {}", i + 1, self.settings.play[i].label()));
         }
+        self.relabel_menus();
+    }
+
+    /// Show each menu item's current shortcuts in its label, e.g.
+    /// "&Save (Ctrl+S)". Shortcuts aren't wx accelerators (see `keys.rs`), so
+    /// they go in the text itself, where screen readers read them.
+    pub fn relabel_menus(&self) {
+        let Some(bar) = self.frame.get_menu_bar() else { return };
+        let by_menu: Vec<(Id, String)> = crate::keymap::commands()
+            .into_iter()
+            .filter_map(|c| match c.action {
+                crate::keymap::Action::Menu(id) => Some((id, self.keymap.keys_text(&c.id))),
+                _ => None,
+            })
+            .collect();
+        MENU_LABELS.with(|m| {
+            for (id, base) in m.borrow().iter() {
+                let keys = by_menu.iter().find(|(i, _)| i == id).map(|(_, k)| k.as_str()).unwrap_or("");
+                let label = if keys.is_empty() { base.clone() } else { format!("{base} ({keys})") };
+                if let Some(item) = bar.find_item(*id) {
+                    item.set_label(&label);
+                }
+            }
+        });
     }
 }
 
@@ -400,8 +461,20 @@ impl App {
         }
     }
 
-    /// Space: pause while playing, resume while paused, play from the cursor
-    /// when stopped.
+    /// Space in "play and stop" mode: stop if playing or paused, otherwise
+    /// play from the cursor. Stopping puts you back where playback started
+    /// (the cursor isn't moved), so Space again replays the same spot; Enter
+    /// is the one that carries on from where you are.
+    pub fn play_stop(&mut self) {
+        if self.is_playing() {
+            self.stop_with(false);
+        } else {
+            self.play(PlayMode::FromCursor);
+        }
+    }
+
+    /// Space (default) and Enter (in "play and stop" mode): pause while
+    /// playing, resume while paused, play from the cursor when stopped.
     pub fn toggle_play(&mut self) {
         match self.engine.as_ref().map(|e| e.state()) {
             Some(PlayState::Playing | PlayState::Paused) => self.pause(),
@@ -409,7 +482,13 @@ impl App {
         }
     }
 
+    /// F8 / Escape: stop, moving the cursor to the stop point if Settings say so.
     pub fn stop(&mut self) {
+        self.stop_with(self.settings.stop_moves_cursor);
+    }
+
+    /// Stop playback; `moves` puts the cursor where playback stopped.
+    fn stop_with(&mut self, moves: bool) {
         self.scan = None;
         let was = self.is_playing();
         let pos = self.here();
@@ -417,7 +496,6 @@ impl App {
             en.stop();
             en.set_speed(1.0);
         }
-        let moves = self.settings.stop_moves_cursor;
         if let Some(doc) = self.doc.as_mut() {
             if was && moves {
                 doc.set_cursor(pos);
@@ -578,6 +656,13 @@ impl App {
         }
         if let Some(d) = self.doc.as_mut() {
             d.undo_limit = s.undo_limit;
+        }
+        // "Space and Enter keys" rebinds Space and Enter in the keymap.
+        if s.space_stops != self.keymap.space_stops() {
+            self.keymap.set_space_stops(s.space_stops);
+            if let Err(e) = self.keymap.save() {
+                notes.push(format!("Could not save shortcuts: {e}"));
+            }
         }
         self.update_play_labels();
         let failed_save = s.save().err();
@@ -841,6 +926,30 @@ pub fn confirm_discard() -> bool {
     r == ID_NO
 }
 
+/// File > Close (Ctrl+F4): close the open sound, offering to save changes.
+pub fn close_sound() {
+    if with(|s| s.doc.is_none()) == Some(true) {
+        with(|s| s.say("No sound open"));
+        return;
+    }
+    if !confirm_discard() {
+        return;
+    }
+    with(|s| {
+        s.scan = None;
+        s.play_sel = None;
+        let title = s.doc.take().map(|d| d.title()).unwrap_or_default();
+        if let Some(en) = s.engine.as_mut() {
+            en.stop();
+            en.set_processor(None);
+            // Let go of the closed sound's audio.
+            en.set_source(Arc::new(Audio::silence(44100, 2, 0)));
+        }
+        s.refresh();
+        s.say(&format!("Closed {title}"));
+    });
+}
+
 pub fn open_file() {
     if !confirm_discard() {
         return;
@@ -889,8 +998,26 @@ impl App {
     }
 }
 
-fn is_wav(p: &std::path::Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("wave"))
+fn extension(p: &std::path::Path) -> String {
+    p.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
+}
+
+/// The format Save uses for an existing file: the last-used format if it's
+/// the same kind as the file, otherwise a sensible one of that kind (an MP3
+/// stays an MP3). `None` if FastEdit can't write that kind of file.
+fn format_for_existing(p: &std::path::Path, preferred: SaveFormat) -> Option<SaveFormat> {
+    let ext = extension(p);
+    if preferred.same_family(&ext) {
+        return Some(preferred);
+    }
+    // Prefer the dialog's "middle" choice of each kind: 24-bit, 192 kbps, quality 5.
+    let fallback = [
+        SaveFormat::Wav(io::WavFormat::Pcm24),
+        SaveFormat::Flac { bits: 24 },
+        SaveFormat::Mp3 { kbps: 192 },
+        SaveFormat::Vorbis { quality: 5 },
+    ];
+    fallback.into_iter().find(|f| f.same_family(&ext))
 }
 
 /// Save the document. `ask` forces a Save As dialog. Returns true on success.
@@ -902,14 +1029,14 @@ pub fn save(ask: bool) -> bool {
     if with(|s| s.need_doc()) != Some(true) {
         return false;
     }
-    let target = match path {
-        Some(p) if !ask && is_wav(&p) => Some((p, fmt)),
+    let target = match path.as_ref().and_then(|p| format_for_existing(p, fmt).map(|f| (p.clone(), f))) {
+        Some(existing) if !ask => Some(existing),
         _ => ask_save_path(&frame, "Save sound as", fmt),
     };
     let Some((target, fmt)) = target else { return false };
     let audio = with(|s| s.doc.as_ref().unwrap().audio().clone()).unwrap();
     let _busy = BusyCursor::new(None);
-    let r = io::save_wav(&target, &audio, fmt);
+    let r = io::save(&target, &audio, fmt);
     with(|s| match r {
         Ok(()) => {
             s.save_format = fmt;
@@ -937,28 +1064,37 @@ pub fn save_selection() {
         return;
     };
     let Some((target, fmt)) = ask_save_path(&frame, "Save selection as", fmt) else { return };
-    let r = io::save_wav(&target, &clip, fmt);
+    let r = {
+        let _busy = BusyCursor::new(None);
+        io::save(&target, &clip, fmt)
+    };
     with(|s| match r {
         Ok(()) => s.say("Selection saved"),
         Err(e) => s.say(&format!("Save failed: {e}")),
     });
 }
 
-fn ask_save_path(frame: &Frame, title: &str, fmt: WavFormat) -> Option<(PathBuf, WavFormat)> {
-    let wildcard = WavFormat::ALL.iter().map(|f| format!("{}|*.wav", f.label())).collect::<Vec<_>>().join("|");
+/// Save As: the file type list holds every format choice (WAV, FLAC, MP3,
+/// Ogg Vorbis at their quality settings); the file gets that type's extension.
+fn ask_save_path(frame: &Frame, title: &str, fmt: SaveFormat) -> Option<(PathBuf, SaveFormat)> {
+    let wildcard = SaveFormat::ALL
+        .iter()
+        .map(|f| format!("{} (*.{ext})|*.{ext}", f.label(), ext = f.extension()))
+        .collect::<Vec<_>>()
+        .join("|");
     let dlg = FileDialog::builder(frame)
         .with_message(title)
         .with_wildcard(&wildcard)
         .with_style(FileDialogStyle::Save | FileDialogStyle::OverwritePrompt)
         .build();
-    dlg.set_filter_index(WavFormat::ALL.iter().position(|f| *f == fmt).unwrap_or(1) as i32);
+    dlg.set_filter_index(SaveFormat::ALL.iter().position(|f| *f == fmt).unwrap_or(1) as i32);
     if dlg.show_modal() != ID_OK {
         return None;
     }
     let mut p = PathBuf::from(dlg.get_path()?);
-    if !is_wav(&p) {
-        p.set_extension("wav");
+    let fmt = SaveFormat::ALL.get(dlg.get_filter_index().max(0) as usize).copied().unwrap_or(fmt);
+    if !fmt.same_family(&extension(&p)) {
+        p.set_extension(fmt.extension());
     }
-    let fmt = WavFormat::ALL.get(dlg.get_filter_index().max(0) as usize).copied().unwrap_or(fmt);
     Some((p, fmt))
 }

@@ -118,14 +118,40 @@ impl Cascade {
         }
     }
 
-    pub fn process(&mut self, bufs: &mut [&mut [f32]]) {
+    /// Use `n` stages. Stages coming back into use start from silence, not
+    /// from whatever they held when last used.
+    pub fn set_stages(&mut self, n: usize) {
+        let n = n.min(MAX_STAGES);
+        if n > self.stages {
+            for ch in self.state.iter_mut() {
+                ch[self.stages..n].fill(State::default());
+            }
+        }
+        self.stages = n;
+    }
+
+    /// Process frames `from..to` of every channel.
+    pub fn process_range(&mut self, bufs: &mut [&mut [f32]], from: usize, to: usize) {
         for (ch, buf) in bufs.iter_mut().enumerate().take(MAX_CH) {
+            let buf = &mut buf[from..to];
             for st in 0..self.stages {
                 self.state[ch][st].run(&self.coefs[st], buf);
+            }
+            // Safety net: every design is stable, but coefficients changing
+            // very fast between extreme settings can still ring a filter up.
+            // Should that ever run away, start this channel afresh rather
+            // than let it reach infinity.
+            let state = &mut self.state[ch];
+            if state[..self.stages].iter().any(|s| !(s.z1.abs() < STATE_GUARD && s.z2.abs() < STATE_GUARD)) {
+                *state = [State::default(); MAX_STAGES];
+                buf.fill(0.0);
             }
         }
     }
 }
+
+/// Far beyond any state a stable filter reaches from sane input.
+const STATE_GUARD: f64 = 1e9;
 
 impl Default for Cascade {
     fn default() -> Self {

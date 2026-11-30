@@ -115,13 +115,29 @@ pub fn process_aligned(proc: &mut dyn Processor, latency: usize, chans: &mut [Ve
 /// stereo pair, get a plain echo.
 pub struct Echo;
 const ECHO_MAX_MS: f32 = 2000.0;
+/// Hard limit of the delay; the lines are sized for it.
+const ECHO_LIMIT_MS: f32 = 20000.0;
+/// Feedback hard limit (%). Past 100% the repeats grow until [`echo_guard`]
+/// holds them.
+const ECHO_FB_LIMIT: f32 = 110.0;
 static ECHO_PARAMS: [ParamSpec; 5] = [
-    ParamSpec::number("delay", "Delay", "ms", 10.0, ECHO_MAX_MS, 300.0, 10.0, 0),
-    ParamSpec::number("feedback", "Feedback", "%", 0.0, 90.0, 40.0, 5.0, 0),
+    ParamSpec::number("delay", "Delay", "ms", 10.0, ECHO_MAX_MS, 300.0, 10.0, 0).limits(1.0, ECHO_LIMIT_MS),
+    ParamSpec::number("feedback", "Feedback", "%", 0.0, 90.0, 40.0, 5.0, 0).limits(-ECHO_FB_LIMIT, ECHO_FB_LIMIT),
     ParamSpec::number("mix", "Wet/dry mix", "%", 0.0, 100.0, 30.0, 5.0, 0),
     ParamSpec::toggle("stereo", "Stereo: repeats bounce between left and right", true),
-    ParamSpec::number("width", "Stereo width", "%", 0.0, 100.0, 100.0, 5.0, 0),
+    ParamSpec::number("width", "Stereo width", "%", 0.0, 100.0, 100.0, 5.0, 0).limits(0.0, 200.0),
 ];
+
+/// Keeps the echo's feedback loop bounded at 100% feedback and beyond.
+/// Leaves |x| <= 10 alone, which is everything the lines can hold at the
+/// normal settings (feedback up to 90%) with input within full scale, then
+/// bends smoothly towards 20.
+#[inline]
+fn echo_guard(x: f32) -> f32 {
+    const KNEE: f32 = 10.0;
+    let a = x.abs();
+    if a <= KNEE { x } else { (KNEE + KNEE * ((a - KNEE) / KNEE).tanh()).copysign(x) }
+}
 
 struct EchoProc {
     rate: f32,
@@ -143,17 +159,17 @@ struct EchoProc {
 impl EchoProc {
     /// FastPlay's delay in whole frames: max(1, delay seconds * rate).
     fn delay_frames(&self, ms: f32) -> f32 {
-        (ms.clamp(1.0, ECHO_MAX_MS) * 0.001 * self.rate).floor().clamp(1.0, self.max_delay)
+        (ms.clamp(1.0, ECHO_LIMIT_MS) * 0.001 * self.rate).floor().clamp(1.0, self.max_delay)
     }
 }
 
 impl Processor for EchoProc {
     fn set_params(&mut self, p: &[f32]) {
         self.delay.set(self.delay_frames(p[0]));
-        self.feedback.set((p[1] / 100.0).clamp(-1.0, 1.0));
+        self.feedback.set((p[1] / 100.0).clamp(-ECHO_FB_LIMIT / 100.0, ECHO_FB_LIMIT / 100.0));
         self.wet.set((p[2] / 100.0).clamp(0.0, 1.0));
         self.cross.set(if p.get(3).copied().unwrap_or(1.0) >= 0.5 { 1.0 } else { 0.0 });
-        self.width.set((p.get(4).copied().unwrap_or(100.0) / 100.0).clamp(0.0, 1.0));
+        self.width.set((p.get(4).copied().unwrap_or(100.0) / 100.0).clamp(0.0, 2.0));
     }
     fn reset(&mut self) {
         for l in self.lines.iter_mut() {
@@ -206,8 +222,8 @@ impl Processor for EchoProc {
                 let in_l = l + ((l + r) * 0.5 - l) * cross;
                 let in_r = r * (1.0 - cross);
                 let (fb_l, fb_r) = (dl + (dr - dl) * cross, dr + (dl - dr) * cross);
-                self.lines[0][self.w] = flush(in_l + fb * fb_l);
-                self.lines[1][self.w] = flush(in_r + fb * fb_r);
+                self.lines[0][self.w] = flush(echo_guard(in_l + fb * fb_l));
+                self.lines[1][self.w] = flush(echo_guard(in_r + fb * fb_r));
                 first = 2;
             }
             for ch in first..nch {
@@ -215,7 +231,7 @@ impl Processor for EchoProc {
                 let e = tap(&line[..]);
                 let x = bufs[ch][i];
                 bufs[ch][i] = x * dry + e * wet;
-                line[self.w] = flush(x + fb * e);
+                line[self.w] = flush(echo_guard(x + fb * e));
             }
             self.w = (self.w + 1) % len;
         }
@@ -228,12 +244,13 @@ impl Effect for Echo {
         &ECHO_PARAMS
     }
     fn render(&self) -> Render {
-        // At 90% feedback and 2 s the repeats take minutes to reach silence;
-        // the renderer trims the tail once it has gone quiet.
+        // At 90% feedback and 2 s the repeats take minutes to reach silence,
+        // and from 100% they never do; the renderer trims the tail once it
+        // has gone quiet.
         Render::Tail(60.0)
     }
     fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
-        let max_delay = (ECHO_MAX_MS * 0.001 * ctx.rate).floor().max(1.0);
+        let max_delay = (ECHO_LIMIT_MS * 0.001 * ctx.rate).floor().max(1.0);
         let len = max_delay as usize + 2;
         let mut e = EchoProc {
             rate: ctx.rate,
@@ -261,18 +278,20 @@ impl Effect for Echo {
 pub struct Equalizer;
 const EQ_BANDWIDTH: f64 = 2.5;
 static EQ_PARAMS: [ParamSpec; 7] = [
-    ParamSpec::number("preamp", "Preamp", "dB", -15.0, 0.0, 0.0, 1.0, 0),
-    ParamSpec::number("bass", "Bass", "dB", -15.0, 15.0, 0.0, 1.0, 0),
-    ParamSpec::number("mid", "Mid", "dB", -15.0, 15.0, 0.0, 1.0, 0),
-    ParamSpec::number("treble", "Treble", "dB", -15.0, 15.0, 0.0, 1.0, 0),
-    ParamSpec::number("bass_freq", "Bass frequency", "Hz", 20.0, 500.0, 50.0, 5.0, 0),
-    ParamSpec::number("mid_freq", "Mid frequency", "Hz", 200.0, 5000.0, 1000.0, 50.0, 0),
-    ParamSpec::number("treble_freq", "Treble frequency", "Hz", 2000.0, 20000.0, 12000.0, 500.0, 0),
+    ParamSpec::number("preamp", "Preamp", "dB", -15.0, 0.0, 0.0, 1.0, 0).limits(-48.0, 24.0),
+    ParamSpec::number("bass", "Bass", "dB", -15.0, 15.0, 0.0, 1.0, 0).limits(-48.0, 30.0),
+    ParamSpec::number("mid", "Mid", "dB", -15.0, 15.0, 0.0, 1.0, 0).limits(-48.0, 30.0),
+    ParamSpec::number("treble", "Treble", "dB", -15.0, 15.0, 0.0, 1.0, 0).limits(-48.0, 30.0),
+    // Any band may go anywhere; `peaking` keeps it below Nyquist.
+    ParamSpec::number("bass_freq", "Bass frequency", "Hz", 20.0, 500.0, 50.0, 5.0, 0).limits(1.0, 96000.0),
+    ParamSpec::number("mid_freq", "Mid frequency", "Hz", 200.0, 5000.0, 1000.0, 50.0, 0).limits(1.0, 96000.0),
+    ParamSpec::number("treble_freq", "Treble frequency", "Hz", 2000.0, 20000.0, 12000.0, 500.0, 0).limits(1.0, 96000.0),
 ];
 
 /// FastPlay's `PeakingEq::Design`: [b0, b1, b2, a1, a2], `bw` in octaves.
 fn peaking(rate: f64, center: f64, bw: f64, gain_db: f64) -> [f64; 5] {
-    let f0 = center.clamp(10.0, rate * 0.45);
+    // FastPlay's floor was 10 Hz; no normal setting goes below 20.
+    let f0 = center.clamp(1.0, rate * 0.45);
     let a = 10f64.powf(gain_db / 40.0);
     let w0 = 2.0 * PI * f0 / rate;
     let (sw, cw) = (w0.sin(), w0.cos());
@@ -391,11 +410,11 @@ impl Effect for Equalizer {
 /// release.
 pub struct Compressor;
 static COMP_PARAMS: [ParamSpec; 5] = [
-    ParamSpec::number("threshold", "Threshold", "dB", -60.0, 0.0, -20.0, 3.0, 0),
-    ParamSpec::number("ratio", "Ratio", "to 1", 1.0, 20.0, 4.0, 1.0, 1),
-    ParamSpec::number("attack", "Attack", "ms", 0.01, 500.0, 20.0, 10.0, 2),
-    ParamSpec::number("release", "Release", "ms", 10.0, 2000.0, 200.0, 50.0, 0),
-    ParamSpec::number("gain", "Output gain", "dB", -20.0, 20.0, 0.0, 1.0, 0),
+    ParamSpec::number("threshold", "Threshold", "dB", -60.0, 0.0, -20.0, 3.0, 0).limits(-120.0, 0.0),
+    ParamSpec::number("ratio", "Ratio", "to 1", 1.0, 20.0, 4.0, 1.0, 1).limits(1.0, 100.0),
+    ParamSpec::number("attack", "Attack", "ms", 0.01, 500.0, 20.0, 10.0, 2).limits(0.01, 5000.0),
+    ParamSpec::number("release", "Release", "ms", 10.0, 2000.0, 200.0, 50.0, 0).limits(1.0, 20000.0),
+    ParamSpec::number("gain", "Output gain", "dB", -20.0, 20.0, 0.0, 1.0, 0).limits(-60.0, 40.0),
 ];
 
 struct CompProc {
@@ -471,15 +490,17 @@ impl Effect for Compressor {
 /// as in FastPlay. See [`AutoGain::latency`] and [`process_aligned`].
 pub struct AutoGain;
 const NORM_MAX_LOOK_MS: f32 = 200.0;
+/// Hard limit of the lookahead; the buffers are sized for it.
+const NORM_LIMIT_LOOK_MS: f32 = 1000.0;
 static NORM_PARAMS: [ParamSpec; 4] = [
-    ParamSpec::number("target", "Target level", "dB", -40.0, 0.0, -3.0, 1.0, 0),
-    ParamSpec::number("lookahead", "Lookahead", "ms", 0.0, NORM_MAX_LOOK_MS, 50.0, 10.0, 0),
-    ParamSpec::number("max_gain", "Maximum boost", "dB", 0.0, 40.0, 20.0, 1.0, 0),
-    ParamSpec::number("release", "Release", "ms", 50.0, 5000.0, 1000.0, 50.0, 0),
+    ParamSpec::number("target", "Target level", "dB", -40.0, 0.0, -3.0, 1.0, 0).limits(-120.0, 0.0),
+    ParamSpec::number("lookahead", "Lookahead", "ms", 0.0, NORM_MAX_LOOK_MS, 50.0, 10.0, 0).limits(0.0, NORM_LIMIT_LOOK_MS),
+    ParamSpec::number("max_gain", "Maximum boost", "dB", 0.0, 40.0, 20.0, 1.0, 0).limits(0.0, 60.0),
+    ParamSpec::number("release", "Release", "ms", 50.0, 5000.0, 1000.0, 50.0, 0).limits(1.0, 30000.0),
 ];
 
 fn norm_look(rate: f64, ms: f32) -> usize {
-    (rate * ms.clamp(0.0, NORM_MAX_LOOK_MS) as f64 / 1000.0) as usize
+    (rate * ms.clamp(0.0, NORM_LIMIT_LOOK_MS) as f64 / 1000.0) as usize
 }
 
 fn coefficient(ms: f64, rate: f64) -> f64 {
@@ -529,10 +550,10 @@ impl Processor for NormProc {
         self.look
     }
     fn set_params(&mut self, p: &[f32]) {
-        self.target = 10f64.powf(p[0].clamp(-40.0, 0.0) as f64 / 20.0);
-        self.max_gain = 10f64.powf(p[2].clamp(0.0, 40.0) as f64 / 20.0);
-        self.release = coefficient(p[3].clamp(50.0, 5000.0) as f64, self.rate);
-        let ms = p[1].clamp(0.0, NORM_MAX_LOOK_MS);
+        let [target, ms, boost, release] = [0, 1, 2, 3].map(|i| NORM_PARAMS[i].clamp(p[i]));
+        self.target = 10f64.powf(target as f64 / 20.0);
+        self.max_gain = 10f64.powf(boost as f64 / 20.0);
+        self.release = coefficient(release as f64, self.rate);
         self.attack = coefficient(ms as f64 / 4.0, self.rate);
         let look = norm_look(self.rate, ms).min(self.max_look);
         if look != self.look {
@@ -605,7 +626,7 @@ impl Effect for AutoGain {
     }
     fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
         let rate = ctx.rate as f64;
-        let max_look = norm_look(rate, NORM_MAX_LOOK_MS);
+        let max_look = norm_look(rate, NORM_LIMIT_LOOK_MS);
         let mut g = NormProc {
             rate,
             target: 1.0,
@@ -924,7 +945,9 @@ impl Effect for ReduceVocals {
 /// FastPlay's mid/side width: 0% is mono, 100% unchanged, 200% extra wide.
 /// Mono and channels past the stereo pair pass through.
 pub struct StereoWidth;
-static WIDTH_PARAMS: [ParamSpec; 1] = [ParamSpec::number("width", "Width", "%", 0.0, 200.0, 100.0, 10.0, 0)];
+/// Negative widths mirror the image (-100% swaps left and right).
+static WIDTH_PARAMS: [ParamSpec; 1] =
+    [ParamSpec::number("width", "Width", "%", 0.0, 200.0, 100.0, 10.0, 0).limits(-200.0, 1000.0)];
 
 struct WidthProc {
     width: Smooth,

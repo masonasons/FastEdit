@@ -1,0 +1,622 @@
+//! Editable keyboard map: every command (including each effect and Tools
+//! item) has a stable id and can have any number of shortcuts. Presets:
+//! GoldWave (FastEdit's default) and Sound Forge. Saved to `keys.ini` next to
+//! `settings.ini`.
+//!
+//! All shortcuts are handled from the main window's char hook; menu items
+//! show their shortcut in the label but are not wx accelerators, so a
+//! remapped key can never also fire its old menu command.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use wxdragon::event::KeyboardEvent;
+use wxdragon::prelude::*;
+
+use crate::ids;
+
+// ------------------------------------------------------------------ combos
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Combo {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// wx key code; letters are upper-case ASCII.
+    pub key: i32,
+}
+
+/// Named keys: (name in files and menus, wx code, spoken name).
+const NAMED: &[(&str, i32, &str)] = &[
+    ("Left", WXK_LEFT, "Left arrow"),
+    ("Right", WXK_RIGHT, "Right arrow"),
+    ("Up", WXK_UP, "Up arrow"),
+    ("Down", WXK_DOWN, "Down arrow"),
+    ("Home", WXK_HOME, "Home"),
+    ("End", WXK_END, "End"),
+    ("PageUp", WXK_PAGEUP, "Page up"),
+    ("PageDown", WXK_PAGEDOWN, "Page down"),
+    ("Insert", WXK_INSERT, "Insert"),
+    ("Delete", WXK_DELETE, "Delete"),
+    ("Backspace", WXK_BACK, "Backspace"),
+    ("Tab", WXK_TAB, "Tab"),
+    ("Enter", WXK_RETURN, "Enter"),
+    ("Space", WXK_SPACE, "Space"),
+    ("Escape", WXK_ESCAPE, "Escape"),
+    ("NumEnter", WXK_NUMPAD_ENTER, "Number pad Enter"),
+    ("NumPlus", WXK_NUMPAD_ADD, "Number pad plus"),
+    ("NumMinus", WXK_NUMPAD_SUBTRACT, "Number pad minus"),
+    ("NumMultiply", WXK_NUMPAD_MULTIPLY, "Number pad star"),
+    ("NumDivide", WXK_NUMPAD_DIVIDE, "Number pad slash"),
+    ("NumDecimal", WXK_NUMPAD_DECIMAL, "Number pad decimal"),
+];
+
+/// Punctuation keys (by unshifted character) and their spoken names.
+const PUNCT: &[(char, &str)] = &[
+    ('[', "Left bracket"),
+    (']', "Right bracket"),
+    (',', "Comma"),
+    ('.', "Period"),
+    ('/', "Slash"),
+    (';', "Semicolon"),
+    ('\'', "Apostrophe"),
+    ('-', "Minus"),
+    ('=', "Equals"),
+    ('`', "Grave"),
+    ('\\', "Backslash"),
+];
+
+fn is_modifier(code: i32) -> bool {
+    // (WXK_RAW_CONTROL equals WXK_CONTROL except on macOS.)
+    [WXK_SHIFT, WXK_CONTROL, WXK_RAW_CONTROL, WXK_ALT, WXK_WINDOWS_LEFT, WXK_WINDOWS_RIGHT, WXK_MENU].contains(&code)
+}
+
+impl Combo {
+    pub fn new(ctrl: bool, alt: bool, shift: bool, key: i32) -> Self {
+        let key = if (b'a' as i32..=b'z' as i32).contains(&key) { key - 32 } else { key };
+        Self { ctrl, alt, shift, key }
+    }
+
+    /// The combo for a key-down event; `None` for a bare modifier key.
+    pub fn from_event(k: &KeyboardEvent) -> Option<Self> {
+        let code = k.get_key_code().unwrap_or(0);
+        if code == 0 || is_modifier(code) {
+            return None;
+        }
+        Some(Self::new(k.control_down(), k.alt_down(), k.shift_down(), code))
+    }
+
+    fn key_name(&self) -> Option<String> {
+        let k = self.key;
+        if let Some(n) = NAMED.iter().find(|n| n.1 == k) {
+            return Some(n.0.to_string());
+        }
+        if (WXK_F1..=WXK_F24).contains(&k) {
+            return Some(format!("F{}", k - WXK_F1 + 1));
+        }
+        if (WXK_NUMPAD0..=WXK_NUMPAD9).contains(&k) {
+            return Some(format!("Num{}", k - WXK_NUMPAD0));
+        }
+        let c = char::from_u32(k as u32)?;
+        (c.is_ascii_uppercase() || c.is_ascii_digit() || PUNCT.iter().any(|p| p.0 == c)).then(|| c.to_string())
+    }
+
+    /// "Ctrl+Shift+Left": the form used in keys.ini and menus.
+    pub fn display(&self) -> String {
+        let mut s = String::new();
+        if self.ctrl {
+            s.push_str("Ctrl+");
+        }
+        if self.alt {
+            s.push_str("Alt+");
+        }
+        if self.shift {
+            s.push_str("Shift+");
+        }
+        s.push_str(&self.key_name().unwrap_or_else(|| format!("Key{}", self.key)));
+        s
+    }
+
+    /// "Control+Shift+Left arrow": for speech.
+    pub fn spoken(&self) -> String {
+        let mut s = String::new();
+        if self.ctrl {
+            s.push_str("Control+");
+        }
+        if self.alt {
+            s.push_str("Alt+");
+        }
+        if self.shift {
+            s.push_str("Shift+");
+        }
+        let k = self.key;
+        let name = NAMED
+            .iter()
+            .find(|n| n.1 == k)
+            .map(|n| n.2.to_string())
+            .or_else(|| char::from_u32(k as u32).and_then(|c| PUNCT.iter().find(|p| p.0 == c)).map(|p| p.1.to_string()))
+            .or_else(|| (WXK_NUMPAD0..=WXK_NUMPAD9).contains(&k).then(|| format!("Number pad {}", k - WXK_NUMPAD0)))
+            .unwrap_or_else(|| self.display().rsplit('+').next().unwrap_or_default().to_string());
+        s.push_str(&name);
+        s
+    }
+
+    /// Parse "Ctrl+Shift+Left", "F2", "[", "Ctrl++"... (case-insensitive
+    /// modifiers and named keys).
+    pub fn parse(text: &str) -> Option<Self> {
+        let t = text.trim();
+        if t.is_empty() {
+            return None;
+        }
+        let (mut ctrl, mut alt, mut shift) = (false, false, false);
+        let mut rest = t;
+        loop {
+            let lower = rest.to_ascii_lowercase();
+            let take = |p: &str| lower.starts_with(p) && rest.len() > p.len();
+            if take("ctrl+") {
+                ctrl = true;
+                rest = &rest[5..];
+            } else if take("control+") {
+                ctrl = true;
+                rest = &rest[8..];
+            } else if take("alt+") {
+                alt = true;
+                rest = &rest[4..];
+            } else if take("shift+") {
+                shift = true;
+                rest = &rest[6..];
+            } else {
+                break;
+            }
+        }
+        let lower = rest.to_ascii_lowercase();
+        let key = if let Some(n) = NAMED.iter().find(|n| n.0.eq_ignore_ascii_case(rest)) {
+            n.1
+        } else if let Some(n) = lower.strip_prefix("num").and_then(|d| d.parse::<i32>().ok()).filter(|d| (0..=9).contains(d)) {
+            WXK_NUMPAD0 + n
+        } else if let Some(n) = lower.strip_prefix('f').and_then(|d| d.parse::<i32>().ok()).filter(|d| (1..=24).contains(d)) {
+            WXK_F1 + n - 1
+        } else {
+            let mut cs = rest.chars();
+            let c = cs.next()?;
+            if cs.next().is_some() {
+                return None;
+            }
+            let c = c.to_ascii_uppercase();
+            if !(c.is_ascii_uppercase() || c.is_ascii_digit() || PUNCT.iter().any(|p| p.0 == c)) {
+                return None;
+            }
+            c as i32
+        };
+        Some(Self::new(ctrl, alt, shift, key))
+    }
+}
+
+// ---------------------------------------------------------------- commands
+
+/// What a command does when its key is pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Same as choosing this menu item.
+    Menu(Id),
+    /// Handled directly by `keys::run_key_action`.
+    Key(KeyAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    PlaySel,
+    PlayCursor,
+    PlayAll,
+    PlayLoop,
+    PlayPause,
+    PlayStop,
+    ScanBack,
+    ScanForward,
+    NormalPlay,
+    SeekBack,
+    SeekForward,
+    CursorHome,
+    CursorEnd,
+    CursorSelStart,
+    CursorSelEnd,
+    NudgeStartBack,
+    NudgeStartForward,
+    NudgeEndBack,
+    NudgeEndForward,
+}
+
+#[derive(Debug, Clone)]
+pub struct Command {
+    pub id: String,
+    /// Plain name, for speech and the shortcuts editor.
+    pub name: String,
+    pub category: &'static str,
+    pub action: Action,
+}
+
+/// (id, name, category, action) for the fixed commands, in editor order.
+fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
+    use Action::{Key, Menu};
+    use KeyAction::*;
+    vec![
+        ("new", "New sound", "File", Menu(ids::NEW)),
+        ("open", "Open", "File", Menu(ids::OPEN)),
+        ("save", "Save", "File", Menu(ids::SAVE)),
+        ("save_as", "Save as", "File", Menu(ids::SAVE_AS)),
+        ("save_selection_as", "Save selection as", "File", Menu(ids::SAVE_SELECTION_AS)),
+        ("close", "Close the sound", "File", Menu(ids::CLOSE)),
+        ("exit", "Exit", "File", Menu(ids::EXIT)),
+        ("undo", "Undo", "Edit", Menu(ids::UNDO)),
+        ("redo", "Redo", "Edit", Menu(ids::REDO)),
+        ("cut", "Cut", "Edit", Menu(ids::CUT)),
+        ("copy", "Copy", "Edit", Menu(ids::COPY)),
+        ("paste", "Paste", "Edit", Menu(ids::PASTE)),
+        ("mix_paste", "Mix paste", "Edit", Menu(ids::MIX_PASTE)),
+        ("delete", "Delete the selection", "Edit", Menu(ids::DELETE)),
+        ("trim", "Trim to selection", "Edit", Menu(ids::TRIM)),
+        ("select_all", "Select all", "Edit", Menu(ids::SELECT_ALL)),
+        ("select_none", "Select none", "Edit", Menu(ids::SELECT_NONE)),
+        ("mark_start", "Set start marker", "Edit", Menu(ids::MARK_START)),
+        ("mark_end", "Set finish marker", "Edit", Menu(ids::MARK_END)),
+        ("set_markers", "Set markers", "Edit", Menu(ids::SET_MARKERS)),
+        ("insert_silence", "Insert silence", "Edit", Menu(ids::INSERT_SILENCE)),
+        ("play1", "Play button 1 (set in Settings)", "Playback", Menu(ids::PLAY1)),
+        ("play2", "Play button 2 (set in Settings)", "Playback", Menu(ids::PLAY2)),
+        ("play3", "Play button 3 (set in Settings)", "Playback", Menu(ids::PLAY3)),
+        ("play_sel", "Play the selection", "Playback", Key(PlaySel)),
+        ("play_cursor", "Play from the cursor", "Playback", Key(PlayCursor)),
+        ("play_all", "Play the whole sound", "Playback", Key(PlayAll)),
+        ("play_loop", "Loop the selection", "Playback", Key(PlayLoop)),
+        ("play_pause", "Play or pause", "Playback", Key(PlayPause)),
+        ("play_stop", "Play or stop", "Playback", Key(PlayStop)),
+        ("pause", "Pause", "Playback", Menu(ids::PAUSE)),
+        ("stop", "Stop", "Playback", Menu(ids::STOP)),
+        ("scan_back", "Rewind (hold)", "Playback", Key(ScanBack)),
+        ("scan_forward", "Fast forward (hold)", "Playback", Key(ScanForward)),
+        ("normal_play", "Normal speed play", "Playback", Key(NormalPlay)),
+        ("goto", "Go to time", "Navigation", Menu(ids::GOTO)),
+        ("seek_back", "Move back one step", "Navigation", Key(SeekBack)),
+        ("seek_forward", "Move forward one step", "Navigation", Key(SeekForward)),
+        ("cursor_home", "Go to the start of the sound", "Navigation", Key(CursorHome)),
+        ("cursor_end", "Go to the end of the sound", "Navigation", Key(CursorEnd)),
+        ("cursor_sel_start", "Go to the start marker", "Navigation", Key(CursorSelStart)),
+        ("cursor_sel_end", "Go to the finish marker", "Navigation", Key(CursorSelEnd)),
+        ("nudge_start_back", "Move the start marker back one step", "Navigation", Key(NudgeStartBack)),
+        ("nudge_start_forward", "Move the start marker forward one step", "Navigation", Key(NudgeStartForward)),
+        ("nudge_end_back", "Move the finish marker back one step", "Navigation", Key(NudgeEndBack)),
+        ("nudge_end_forward", "Move the finish marker forward one step", "Navigation", Key(NudgeEndForward)),
+        ("zoom_in", "Smaller step (zoom in)", "Navigation", Menu(ids::ZOOM_IN)),
+        ("zoom_out", "Larger step (zoom out)", "Navigation", Menu(ids::ZOOM_OUT)),
+        ("speak_position", "Speak position", "Information", Menu(ids::SPEAK_POSITION)),
+        ("speak_start", "Speak start marker", "Information", Menu(ids::SPEAK_START)),
+        ("speak_finish", "Speak finish marker", "Information", Menu(ids::SPEAK_END)),
+        ("speak_length", "Speak selection length", "Information", Menu(ids::SPEAK_LENGTH)),
+        ("speak_info", "Speak sound information", "Information", Menu(ids::SPEAK_INFO)),
+        ("speak_peak", "Speak selection peak level", "Information", Menu(ids::SPEAK_PEAK)),
+        ("settings", "Settings", "Options", Menu(ids::SETTINGS)),
+        ("keymap", "Keyboard shortcuts", "Options", Menu(ids::KEYMAP)),
+        ("keys_help", "Keyboard help", "Help", Menu(ids::KEYS_HELP)),
+        ("about", "About FastEdit", "Help", Menu(ids::ABOUT)),
+    ]
+}
+
+/// Every command: the fixed ones, then each effect ("effect:<id>"), each
+/// generator ("tool:<id>") and text to speech ("tts").
+pub fn commands() -> Vec<Command> {
+    let mut v: Vec<Command> = fixed()
+        .into_iter()
+        .map(|(id, name, category, action)| Command { id: id.into(), name: name.into(), category, action })
+        .collect();
+    for (i, e) in fastedit_dsp::registry().iter().enumerate() {
+        v.push(Command {
+            id: format!("effect:{}", e.id()),
+            name: e.plain_name().trim_end_matches("...").to_string(),
+            category: "Effects",
+            action: Action::Menu(ids::EFFECT_BASE + i as i32),
+        });
+    }
+    for (i, g) in fastedit_dsp::generators().iter().enumerate() {
+        v.push(Command {
+            id: format!("tool:{}", g.id()),
+            name: g.plain_name().trim_end_matches("...").to_string(),
+            category: "Tools",
+            action: Action::Menu(ids::GENERATOR_BASE + i as i32),
+        });
+    }
+    v.push(Command { id: "tts".into(), name: "Text to speech".into(), category: "Tools", action: Action::Menu(ids::TEXT_TO_SPEECH) });
+    v
+}
+
+// ----------------------------------------------------------------- presets
+
+pub const PRESETS: [(&str, &str); 2] = [("goldwave", "GoldWave"), ("soundforge", "Sound Forge")];
+
+/// GoldWave's defaults (from GoldWave.exe's built-in shortcut table, which
+/// matches its manual's Appendix B), plus FastEdit's own keys where the user
+/// asked for them: Up/Down zoom (GoldWave: Shift+Up/Down, also bound), Space
+/// play/pause (GoldWave: play/stop; switch in Settings), 1-6 speech info,
+/// Ctrl+Left/Right to the markers, Ctrl+Comma Settings.
+const GOLDWAVE: &[(&str, &[&str])] = &[
+    ("new", &["Ctrl+N"]),
+    ("open", &["Ctrl+O"]),
+    ("save", &["Ctrl+S"]),
+    ("save_as", &["Ctrl+Shift+S"]),
+    ("close", &["Ctrl+F4"]),
+    ("exit", &["Alt+F4"]),
+    ("undo", &["Ctrl+Z"]),
+    ("redo", &["Ctrl+Y"]),
+    ("cut", &["Ctrl+X"]),
+    ("copy", &["Ctrl+C"]),
+    ("paste", &["Ctrl+V"]),
+    ("mix_paste", &["Ctrl+M"]),
+    ("delete", &["Delete"]),
+    ("trim", &["Ctrl+T"]),
+    ("select_all", &["Ctrl+A"]),
+    ("select_none", &["Ctrl+Shift+A"]),
+    ("mark_start", &["["]),
+    ("mark_end", &["]"]),
+    ("set_markers", &["Shift+E", "Ctrl+K"]),
+    ("insert_silence", &["Ctrl+I", "Ctrl+Shift+I"]),
+    ("effect:silence", &["Ctrl+0"]),
+    ("play1", &["F2"]),
+    ("play2", &["F3"]),
+    ("play3", &["F4"]),
+    ("play_pause", &["Space"]),
+    ("pause", &["F7"]),
+    ("stop", &["F8", "Escape"]),
+    ("scan_back", &["F5", "J"]),
+    ("scan_forward", &["F6", "L"]),
+    ("normal_play", &["K", "Shift+K"]),
+    ("goto", &["Ctrl+G"]),
+    ("seek_back", &["Left"]),
+    ("seek_forward", &["Right"]),
+    ("cursor_home", &["Ctrl+Home"]),
+    ("cursor_end", &["Ctrl+End"]),
+    ("cursor_sel_start", &["Home", "Ctrl+Left"]),
+    ("cursor_sel_end", &["End", "Ctrl+Right"]),
+    ("nudge_start_back", &["Shift+Left"]),
+    ("nudge_start_forward", &["Shift+Right"]),
+    ("nudge_end_back", &["Ctrl+Shift+Left"]),
+    ("nudge_end_forward", &["Ctrl+Shift+Right"]),
+    ("zoom_in", &["Up", "Shift+Up"]),
+    ("zoom_out", &["Down", "Shift+Down"]),
+    ("speak_position", &["1"]),
+    ("speak_start", &["2"]),
+    ("speak_finish", &["3"]),
+    ("speak_length", &["4"]),
+    ("speak_info", &["5"]),
+    ("speak_peak", &["6"]),
+    ("settings", &["Ctrl+,", "F11"]),
+    ("keys_help", &["F1"]),
+];
+
+/// Sound Forge Pro's defaults, mapped onto FastEdit's commands (from the
+/// Sound Forge keyboard reference). Commands Sound Forge has no default for
+/// keep FastEdit's keys where they don't clash (speech info, settings).
+const SOUNDFORGE: &[(&str, &[&str])] = &[
+    ("new", &["Ctrl+N", "Ctrl+Shift+N"]),
+    ("open", &["Ctrl+O", "Ctrl+Alt+F2"]),
+    ("save", &["Ctrl+S", "Alt+Shift+F2"]),
+    ("save_as", &["Ctrl+Shift+S", "Alt+F2"]),
+    ("close", &["Ctrl+W", "Ctrl+F4"]),
+    ("exit", &["Alt+F4"]),
+    ("undo", &["Ctrl+Z", "Alt+Backspace"]),
+    ("redo", &["Ctrl+Shift+Z"]),
+    ("cut", &["Ctrl+X"]),
+    ("copy", &["Ctrl+C", "Ctrl+Insert"]),
+    ("paste", &["Ctrl+V", "Shift+Insert"]),
+    ("mix_paste", &["Ctrl+M"]),
+    ("delete", &["Delete"]),
+    ("trim", &["Ctrl+T"]),
+    ("select_all", &["Ctrl+A"]),
+    ("select_none", &["S", "/"]),
+    ("mark_start", &["I"]),
+    ("mark_end", &["O"]),
+    ("set_markers", &["Ctrl+Shift+D"]),
+    ("goto", &["Ctrl+G"]),
+    ("play_stop", &["Space", "F12"]),
+    ("play_all", &["Shift+Space", "Shift+F12"]),
+    ("play_pause", &["Enter", "Ctrl+F12"]),
+    ("play_loop", &["Q"]),
+    ("stop", &["Escape"]),
+    ("scan_back", &["J"]),
+    ("scan_forward", &["L"]),
+    ("seek_back", &["Left"]),
+    ("seek_forward", &["Right"]),
+    ("zoom_in", &["Up"]),
+    ("zoom_out", &["Down"]),
+    ("cursor_home", &["Ctrl+Home", "Ctrl+Left"]),
+    ("cursor_end", &["Ctrl+End", "Ctrl+Right"]),
+    ("cursor_sel_start", &["Home"]),
+    ("cursor_sel_end", &["End"]),
+    ("speak_position", &["1"]),
+    ("speak_start", &["2"]),
+    ("speak_finish", &["3"]),
+    ("speak_length", &["4"]),
+    ("speak_info", &["5", "Alt+Enter"]),
+    ("speak_peak", &["6"]),
+    ("settings", &["Ctrl+,"]),
+    ("keys_help", &["F1"]),
+];
+
+// ------------------------------------------------------------------ keymap
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keymap {
+    /// Preset this map started from (for the editor's Preset list).
+    pub preset: String,
+    binds: HashMap<String, Vec<Combo>>,
+}
+
+impl Keymap {
+    pub fn preset(name: &str) -> Self {
+        let table = if name == "soundforge" { SOUNDFORGE } else { GOLDWAVE };
+        let mut binds: HashMap<String, Vec<Combo>> = HashMap::new();
+        for (cmd, keys) in table {
+            binds.insert(cmd.to_string(), keys.iter().filter_map(|k| Combo::parse(k)).collect());
+        }
+        Keymap { preset: if name == "soundforge" { name.into() } else { "goldwave".into() }, binds }
+    }
+
+    pub fn keys(&self, cmd: &str) -> &[Combo] {
+        self.binds.get(cmd).map_or(&[], Vec::as_slice)
+    }
+
+    /// The command bound to `combo`, if any.
+    pub fn command_for(&self, combo: Combo) -> Option<&str> {
+        self.binds.iter().find(|(_, ks)| ks.contains(&combo)).map(|(c, _)| c.as_str())
+    }
+
+    /// Bind `combo` to `cmd`, taking it away from any other command.
+    pub fn add(&mut self, cmd: &str, combo: Combo) {
+        for ks in self.binds.values_mut() {
+            ks.retain(|k| *k != combo);
+        }
+        self.binds.entry(cmd.to_string()).or_default().push(combo);
+    }
+
+    pub fn remove(&mut self, cmd: &str, combo: Combo) {
+        if let Some(ks) = self.binds.get_mut(cmd) {
+            ks.retain(|k| *k != combo);
+        }
+    }
+
+    /// "Ctrl+S, F2" or "" for menus and the editor.
+    pub fn keys_text(&self, cmd: &str) -> String {
+        self.keys(cmd).iter().map(Combo::display).collect::<Vec<_>>().join(", ")
+    }
+
+    pub fn path() -> Option<PathBuf> {
+        crate::settings::settings_path().map(|p| p.with_file_name("keys.ini"))
+    }
+
+    /// The saved map, or the GoldWave preset. `space_stops` migrates the
+    /// older Settings option (Space play/stop, Enter pause) when there is no
+    /// saved map yet.
+    pub fn load(space_stops: bool) -> Self {
+        let Some(text) = Self::path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+            let mut k = Self::preset("goldwave");
+            if space_stops {
+                k.set_space_stops(true);
+            }
+            return k;
+        };
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut k = Keymap { preset: "goldwave".into(), binds: HashMap::new() };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            let Some((cmd, keys)) = line.split_once('=') else { continue };
+            let (cmd, keys) = (cmd.trim(), keys.trim());
+            if cmd == "preset" {
+                k.preset = keys.to_string();
+                continue;
+            }
+            let combos: Vec<Combo> = keys.split('|').filter_map(Combo::parse).collect();
+            k.binds.insert(cmd.to_string(), combos);
+        }
+        k
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("# FastEdit keyboard shortcuts: command = Key | Key\n");
+        out.push_str(&format!("preset = {}\n", self.preset));
+        for c in commands() {
+            out.push_str(&format!(
+                "{} = {}\n",
+                c.id,
+                self.keys(&c.id).iter().map(Combo::display).collect::<Vec<_>>().join(" | ")
+            ));
+        }
+        out
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::path().ok_or_else(|| std::io::Error::other("no config directory"))?;
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, self.to_text())
+    }
+
+    /// True when Space plays and stops (and Enter pauses).
+    pub fn space_stops(&self) -> bool {
+        Combo::parse("Space").is_some_and(|s| self.keys("play_stop").contains(&s))
+    }
+
+    /// The Settings "Space and Enter keys" option: rebind Space and Enter.
+    pub fn set_space_stops(&mut self, on: bool) {
+        let (space, enter) = (Combo::parse("Space").unwrap(), Combo::parse("Enter").unwrap());
+        if on {
+            self.add("play_stop", space);
+            self.add("play_pause", enter);
+        } else {
+            self.add("play_pause", space);
+            self.remove("play_pause", enter);
+            self.remove("play_stop", enter);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combos_round_trip() {
+        for s in ["Ctrl+Shift+Left", "F2", "Space", "[", "]", "Ctrl+,", "Alt+Enter", "Num5", "Ctrl+Alt+F2", "1", "Q", "/", "\\"] {
+            let c = Combo::parse(s).unwrap_or_else(|| panic!("parse {s}"));
+            assert_eq!(c.display(), s);
+            assert_eq!(Combo::parse(&c.display()), Some(c));
+        }
+        assert_eq!(Combo::parse("ctrl+s"), Combo::parse("Ctrl+S"));
+        assert_eq!(Combo::parse("Ctrl+Shift+Left").unwrap().spoken(), "Control+Shift+Left arrow");
+        assert_eq!(Combo::parse("[").unwrap().spoken(), "Left bracket");
+        assert!(Combo::parse("Ctrl+").is_none());
+        assert!(Combo::parse("Banana").is_none());
+    }
+
+    #[test]
+    fn presets_use_real_commands_and_valid_keys() {
+        let ids: Vec<String> = commands().into_iter().map(|c| c.id).collect();
+        for (table, name) in [(GOLDWAVE, "goldwave"), (SOUNDFORGE, "soundforge")] {
+            let mut seen = std::collections::HashSet::new();
+            for (cmd, keys) in table {
+                assert!(ids.iter().any(|i| i == cmd), "{name}: unknown command {cmd}");
+                for k in *keys {
+                    let c = Combo::parse(k).unwrap_or_else(|| panic!("{name}: bad key {k} for {cmd}"));
+                    assert!(seen.insert(c), "{name}: {k} is bound twice");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn add_takes_key_from_other_command_and_saves() {
+        let mut k = Keymap::preset("goldwave");
+        let f2 = Combo::parse("F2").unwrap();
+        assert_eq!(k.command_for(f2), Some("play1"));
+        k.add("save", f2);
+        assert_eq!(k.command_for(f2), Some("save"));
+        assert!(!k.keys("play1").contains(&f2));
+        let back = Keymap::parse(&k.to_text());
+        assert_eq!(back.command_for(f2), Some("save"));
+        assert_eq!(back.keys("save").len(), 2);
+    }
+
+    #[test]
+    fn space_mode_rebinds_space_and_enter() {
+        let mut k = Keymap::preset("goldwave");
+        assert!(!k.space_stops());
+        k.set_space_stops(true);
+        assert!(k.space_stops());
+        assert_eq!(k.command_for(Combo::parse("Enter").unwrap()), Some("play_pause"));
+        k.set_space_stops(false);
+        assert_eq!(k.command_for(Combo::parse("Space").unwrap()), Some("play_pause"));
+        assert_eq!(k.command_for(Combo::parse("Enter").unwrap()), None);
+    }
+}

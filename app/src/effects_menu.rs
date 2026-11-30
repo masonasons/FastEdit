@@ -74,14 +74,14 @@ pub fn build() -> Menu {
         match entry {
             Item(id, label) => {
                 if let Some(cmd) = command_id(id) {
-                    menu.append(cmd, label, "", ItemKind::Normal);
+                    menu.append(cmd, &crate::state::menu_label(cmd, label), "", ItemKind::Normal);
                 }
             }
             Sub(label, items) => {
                 let sub = Menu::builder().build();
                 for (id, item) in *items {
                     if let Some(cmd) = command_id(id) {
-                        sub.append(cmd, item, "", ItemKind::Normal);
+                        sub.append(cmd, &crate::state::menu_label(cmd, item), "", ItemKind::Normal);
                     }
                 }
                 menu.append_submenu(sub, label, "");
