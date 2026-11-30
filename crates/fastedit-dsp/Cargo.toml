@@ -1,0 +1,9 @@
+[package]
+name = "fastedit-dsp"
+description = "Effects for FastEdit: realtime-previewable processors and offline rendering"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastedit-core.workspace = true

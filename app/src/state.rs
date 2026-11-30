@@ -1,0 +1,964 @@
+//! Application state, main window construction and command handling.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use fastedit_core::io::{self, WavFormat};
+use fastedit_core::time::{self, ZOOM_LEVELS};
+use fastedit_core::{Audio, Document};
+use fastedit_engine::{Engine, State as PlayState};
+use fastedit_speech::{Priority, Speech};
+use wxdragon::prelude::*;
+
+use crate::ids;
+use crate::settings::{PlayMode, Settings};
+
+pub struct App {
+    pub frame: Frame,
+    pub panel: Panel,
+    pub doc: Option<Document>,
+    pub engine: Option<Engine>,
+    pub speech: Speech,
+    pub settings: Settings,
+    pub zoom: usize,
+    pub clipboard: Option<Audio>,
+    scan: Option<Scan>,
+    /// Set while playing in a selection mode (Selection, Loop Selection):
+    /// the region last given to the engine, so marker changes can follow.
+    play_sel: Option<std::ops::Range<usize>>,
+    /// Format of the last save this session (starts from the setting).
+    pub save_format: WavFormat,
+    _timer: Option<Timer<Frame>>,
+}
+
+struct Scan {
+    key: i32,
+    /// Resume normal playback on release (vs. stop).
+    resume: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with the application state. Returns `None` if the state is
+/// already borrowed (a re-entrant event during a modal loop) â€” callers that
+/// show dialogs must release the state first.
+pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
+}
+
+// ------------------------------------------------------------------ UI setup
+
+pub fn build_ui(frame: Frame) {
+    frame.set_menu_bar(build_menus());
+    let status = frame.create_status_bar(3, 0, ID_ANY as i32, "status");
+    let _ = status;
+
+    let panel = Panel::builder(&frame).build();
+    panel.set_accessibility_label("Sound editor");
+    panel.set_can_focus(true);
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    sizer.add(&panel, 1, SizerFlag::Expand, 0);
+    frame.set_sizer(sizer, true);
+
+    let settings = Settings::load();
+    let engine = Engine::new(settings.device.clone());
+    let engine_error = engine.as_ref().err().cloned();
+    let fallback = engine.as_ref().is_ok_and(|e| e.used_fallback);
+    let timer = Timer::new(&frame);
+    timer.on_tick(|_| tick());
+    timer.start(40, false);
+
+    let mut speech = Speech::new();
+    speech.set_enabled(settings.speech_enabled);
+    if settings.speech_backend.is_some() {
+        speech.set_backend(settings.speech_backend.clone());
+    }
+
+    let app = App {
+        frame,
+        panel,
+        doc: None,
+        engine: engine.ok(),
+        speech,
+        zoom: settings.default_zoom,
+        clipboard: None,
+        scan: None,
+        play_sel: None,
+        save_format: settings.save_format,
+        settings,
+        _timer: Some(timer),
+    };
+    APP.with(|a| *a.borrow_mut() = Some(app));
+
+    frame.on_menu(|e| crate::keys::command(e.get_id()));
+    frame.on_char_hook(|e: WindowEventData| {
+        let handled = match &e {
+            WindowEventData::Keyboard(k) => crate::keys::key_down(k),
+            _ => false,
+        };
+        e.skip(!handled);
+    });
+    panel.on_key_up(|e: WindowEventData| {
+        if let WindowEventData::Keyboard(k) = &e {
+            crate::keys::key_up(k.get_key_code().unwrap_or(0));
+        }
+        e.skip(true);
+    });
+    frame.on_close(|e: WindowEventData| {
+        if confirm_discard() {
+            with(|s| {
+                if let Some(en) = s.engine.as_mut() {
+                    en.stop();
+                }
+                s._timer = None;
+            });
+            // Free the audio stream and speech backend now, while the UI and
+            // COM are still up. Left to thread-local teardown after the main
+            // loop ends, they held the process open for about 1.6 seconds.
+            let app = APP.with(|a| a.borrow_mut().take());
+            drop(app);
+            e.skip(true);
+        } else if let WindowEventData::General(ev) = &e {
+            ev.veto();
+        }
+    });
+
+    with(|s| {
+        s.refresh();
+        s.update_play_labels();
+        s.panel.set_focus();
+        let mut msg = String::from("FastEdit ready. Press Control O to open a file, F1 for keys.");
+        if let Some(err) = engine_error {
+            msg = format!("{msg} No audio output: {err}");
+        } else if fallback {
+            msg = format!("{msg} Your chosen audio device was not found; using the default device.");
+        }
+        s.speech.speak(&msg, Priority::Queue);
+    });
+
+    // Open a file passed on the command line.
+    if let Some(path) = std::env::args_os().nth(1) {
+        open_path(PathBuf::from(path));
+    }
+}
+
+fn build_menus() -> MenuBar {
+    let file = Menu::builder()
+        .append_item(ids::NEW, "&New...\tCtrl+N", "Create a new, empty sound")
+        .append_item(ids::OPEN, "&Open...\tCtrl+O", "Open an audio file")
+        .append_separator()
+        .append_item(ids::SAVE, "&Save\tCtrl+S", "Save the sound")
+        .append_item(ids::SAVE_AS, "Save &As...\tCtrl+Shift+S", "Save the sound under a new name")
+        .append_item(ids::SAVE_SELECTION_AS, "Save Se&lection As...", "Save just the selection to a file")
+        .append_separator()
+        .append_item(ids::EXIT, "E&xit\tAlt+F4", "Quit FastEdit")
+        .build();
+    let edit = Menu::builder()
+        .append_item(ids::UNDO, "&Undo\tCtrl+Z", "")
+        .append_item(ids::REDO, "&Redo\tCtrl+Y", "")
+        .append_separator()
+        .append_item(ids::CUT, "Cu&t\tCtrl+X", "Cut the selection")
+        .append_item(ids::COPY, "&Copy\tCtrl+C", "Copy the selection")
+        .append_item(ids::PASTE, "&Paste\tCtrl+V", "Insert the clipboard at the cursor")
+        .append_item(ids::MIX_PASTE, "&Mix\tCtrl+M", "Mix the clipboard into the sound at the cursor")
+        .append_item(ids::DELETE, "&Delete\tDel", "Delete the selection")
+        .append_item(ids::TRIM, "T&rim to Selection\tCtrl+T", "Keep only the selection")
+        .append_separator()
+        .append_item(ids::SELECT_ALL, "Select &All\tCtrl+A", "")
+        .append_item(ids::SELECT_NONE, "Select &None\tCtrl+Shift+A", "")
+        .append_item(ids::MARK_START, "Set &Start Marker ([)", "Set the start marker at the cursor or playback position")
+        .append_item(ids::MARK_END, "Set &Finish Marker (])", "Set the finish marker at the cursor or playback position")
+        .append_item(ids::SET_MARKERS, "Set Mar&kers...\tCtrl+K", "Type exact start and finish times")
+        .append_separator()
+        .append_item(ids::INSERT_SILENCE, "&Insert Silence...\tCtrl+Shift+I", "Insert silence at the cursor")
+        .build();
+    let control = Menu::builder()
+        // Labels are filled in from Settings by `update_play_labels`.
+        .append_item(ids::PLAY1, "Play &1\tF2", "Play button 1; set what it does in Settings")
+        .append_item(ids::PLAY2, "Play &2\tF3", "Play button 2; set what it does in Settings")
+        .append_item(ids::PLAY3, "Play &3\tF4", "Play button 3; set what it does in Settings")
+        .append_separator()
+        .append_item(ids::PAUSE, "&Pause\tF7", "Pause or resume playback")
+        .append_item(ids::STOP, "S&top (Escape)\tF8", "Stop playback")
+        .append_separator()
+        .append_item(ids::GOTO, "&Go To...\tCtrl+G", "Move the cursor to a typed time")
+        .build();
+    let view = Menu::builder()
+        .append_item(ids::ZOOM_IN, "Zoom &In (Up Arrow)", "Smaller seek steps")
+        .append_item(ids::ZOOM_OUT, "Zoom &Out (Down Arrow)", "Larger seek steps")
+        .append_separator()
+        .append_item(ids::SPEAK_POSITION, "Speak &Position (1)", "")
+        .append_item(ids::SPEAK_START, "Speak &Start Marker (2)", "")
+        .append_item(ids::SPEAK_END, "Speak &Finish Marker (3)", "")
+        .append_item(ids::SPEAK_LENGTH, "Speak Selection &Length (4)", "")
+        .append_item(ids::SPEAK_INFO, "Speak Sound &Information (5)", "")
+        .append_item(ids::SPEAK_PEAK, "Speak Selection Pea&k Level (6)", "")
+        .build();
+
+    let effects = crate::effects_menu::build();
+
+    let options = Menu::builder()
+        .append_item(ids::SETTINGS, "&Settings... (Ctrl+Comma)", "Play keys, audio device, speech and editing options")
+        .build();
+
+    let help = Menu::builder()
+        .append_item(ids::KEYS_HELP, "&Keyboard Commands\tF1", "")
+        .append_item(ids::ABOUT, "&About FastEdit", "")
+        .build();
+
+    MenuBar::builder()
+        .append(file, "&File")
+        .append(edit, "&Edit")
+        .append(control, "Co&ntrol")
+        .append(view, "&View")
+        .append(effects, "Effe&cts")
+        .append(options, "&Options")
+        .append(help, "&Help")
+        .build()
+}
+
+impl App {
+    /// Show each play key's configured action in the Control menu, so the
+    /// screen reader reads e.g. "Play: Loop selection F2".
+    pub fn update_play_labels(&self) {
+        let Some(bar) = self.frame.get_menu_bar() else { return };
+        for (i, (id, key)) in [(ids::PLAY1, "F2"), (ids::PLAY2, "F3"), (ids::PLAY3, "F4")].into_iter().enumerate() {
+            if let Some(item) = bar.find_item(id) {
+                item.set_label(&format!("Play &{}: {}\t{key}", i + 1, self.settings.play[i].label()));
+            }
+        }
+    }
+}
+
+/// 40 ms UI tick: free retired engine objects, notice playback ending,
+/// recover from device loss, keep the status bar current while playing.
+fn tick() {
+    with(|s| {
+        let Some(en) = s.engine.as_mut() else { return };
+        let ev = en.poll();
+        if ev.device_error {
+            let _ = en.reopen();
+            if let Some(doc) = &s.doc {
+                let a = Arc::new(doc.audio().clone());
+                s.engine.as_mut().unwrap().set_source(a);
+            }
+            s.speech.say("Audio device changed");
+            return;
+        }
+        if ev.fault {
+            s.scan = None;
+            s.say("Playback stopped because of an internal error");
+            s.update_status();
+            return;
+        }
+        if ev.finished && s.scan.is_none() {
+            s.update_status();
+        } else if s.is_playing() {
+            s.update_status();
+        }
+    });
+}
+
+// ----------------------------------------------------------------- State ops
+
+impl App {
+    pub fn say(&mut self, text: &str) {
+        self.speech.say(text);
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.doc.as_ref().map_or(44100, Document::rate)
+    }
+
+    pub fn fmt(&self, frames: usize) -> String {
+        time::format_frames(frames, self.rate(), self.settings.time_format)
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| e.state() != PlayState::Stopped)
+    }
+
+    /// Playback position while playing, otherwise the cursor.
+    pub fn here(&self) -> usize {
+        match (&self.engine, &self.doc) {
+            (Some(e), Some(_)) if e.state() != PlayState::Stopped => e.position(),
+            (_, Some(d)) => d.cursor(),
+            _ => 0,
+        }
+    }
+
+    /// Require an open document; announce if there isn't one.
+    pub fn need_doc(&mut self) -> bool {
+        if self.doc.is_none() {
+            self.say("No sound open");
+            return false;
+        }
+        true
+    }
+
+    pub fn sync_engine(&mut self) {
+        if let (Some(doc), Some(en)) = (&self.doc, self.engine.as_mut()) {
+            en.set_source(Arc::new(doc.audio().clone()));
+        }
+    }
+
+    pub fn set_doc(&mut self, mut doc: Document) {
+        doc.undo_limit = self.settings.undo_limit;
+        if let Some(en) = self.engine.as_mut() {
+            en.stop();
+        }
+        self.doc = Some(doc);
+        self.sync_engine();
+        self.refresh();
+    }
+
+    pub fn refresh(&mut self) {
+        let title = match &self.doc {
+            Some(d) => format!("{}{} - FastEdit", d.title(), if d.modified { " *" } else { "" }),
+            None => "FastEdit".into(),
+        };
+        self.frame.set_title(&title);
+        self.update_status();
+    }
+
+    pub fn update_status(&mut self) {
+        self.follow_selection();
+        let Some(doc) = &self.doc else {
+            self.frame.set_status_text("No sound", 0);
+            self.frame.set_status_text("", 1);
+            self.frame.set_status_text(&format!("Zoom {}", time::describe_step(ZOOM_LEVELS[self.zoom])), 2);
+            return;
+        };
+        let sel = doc.selection();
+        let pos = self.fmt(self.here());
+        let s0 = format!("Position {pos} of {}", self.fmt(doc.len()));
+        let s1 = format!("Selection {} to {} ({})", self.fmt(sel.start), self.fmt(sel.end), self.fmt(sel.len()));
+        let s2 = format!("Zoom {}", time::describe_step(ZOOM_LEVELS[self.zoom]));
+        self.frame.set_status_text(&s0, 0);
+        self.frame.set_status_text(&s1, 1);
+        self.frame.set_status_text(&s2, 2);
+        self.panel.set_accessibility_value(&format!("{s0}, {s1}"));
+    }
+
+    /// While playing the selection, keep the engine's play region on the
+    /// markers, so moving them changes what you hear immediately. Called from
+    /// `update_status`, which every marker change already goes through.
+    fn follow_selection(&mut self) {
+        if !self.is_playing() {
+            self.play_sel = None;
+            return;
+        }
+        let (Some(current), Some(doc), None) = (&self.play_sel, &self.doc, &self.scan) else { return };
+        let sel = doc.selection().range();
+        if sel.is_empty() || sel == *current {
+            return;
+        }
+        self.play_sel = Some(sel.clone());
+        if let Some(en) = self.engine.as_mut() {
+            en.set_region(sel);
+        }
+    }
+
+    /// After any edit: hand the new audio to the engine, update UI, speak.
+    pub fn edited(&mut self, message: &str) {
+        self.sync_engine();
+        self.refresh();
+        if !message.is_empty() {
+            self.say(message);
+        }
+    }
+
+    // ---- transport ----
+
+    /// Play key `key` (0 = F2, 1 = F3, 2 = F4) as configured in Settings.
+    pub fn play_key(&mut self, key: usize) {
+        let mode = self.settings.play[key.min(2)];
+        self.play(mode);
+    }
+
+    pub fn play(&mut self, mode: PlayMode) {
+        if !self.need_doc() {
+            return;
+        }
+        let doc = self.doc.as_ref().unwrap();
+        let roll = (self.settings.roll_secs * doc.rate() as f64) as usize;
+        let (from, region, looping) = mode.resolve(doc, roll);
+        if region.is_empty() {
+            self.say("Nothing to play");
+            return;
+        }
+        let follows = matches!(mode, PlayMode::Selection | PlayMode::LoopSelection) && region == doc.selection().range();
+        self.play_sel = follows.then(|| region.clone());
+        if let Some(en) = self.engine.as_mut() {
+            en.set_processor(None);
+            en.play(from, region, looping);
+        } else {
+            self.say("No audio output device");
+        }
+    }
+
+    /// Space: pause while playing, resume while paused, play from the cursor
+    /// when stopped.
+    pub fn toggle_play(&mut self) {
+        match self.engine.as_ref().map(|e| e.state()) {
+            Some(PlayState::Playing | PlayState::Paused) => self.pause(),
+            _ => self.play(PlayMode::FromCursor),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.scan = None;
+        let was = self.is_playing();
+        let pos = self.here();
+        if let Some(en) = self.engine.as_mut() {
+            en.stop();
+            en.set_speed(1.0);
+        }
+        let moves = self.settings.stop_moves_cursor;
+        if let Some(doc) = self.doc.as_mut() {
+            if was && moves {
+                doc.set_cursor(pos);
+            }
+            let at = if moves { pos } else { doc.cursor() };
+            if self.settings.speak_on_stop {
+                let t = self.fmt(at);
+                self.say(&t);
+            }
+        }
+        self.update_status();
+    }
+
+    /// K: play forward at normal speed. Ends any scan, resumes if paused,
+    /// and starts from the cursor if stopped.
+    pub fn normal_play(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        if !self.is_playing() {
+            self.play(PlayMode::FromCursor);
+            return;
+        }
+        self.scan = None;
+        if let Some(en) = self.engine.as_mut() {
+            en.set_speed(1.0);
+            en.set_paused(false);
+        }
+        self.update_status();
+    }
+
+    pub fn pause(&mut self) {
+        let Some(en) = self.engine.as_mut() else { return };
+        match en.state() {
+            PlayState::Playing => {
+                en.set_paused(true);
+                if self.settings.speak_on_pause {
+                    self.say("Paused");
+                }
+            }
+            PlayState::Paused => en.set_paused(false),
+            PlayState::Stopped => {}
+        }
+    }
+
+    pub fn scan_start(&mut self, key: i32, forward: bool) {
+        if !self.need_doc() || self.scan.is_some() {
+            return;
+        }
+        let resume = self.is_playing();
+        if !resume {
+            let cursor = self.doc.as_ref().unwrap().cursor();
+            let len = self.doc.as_ref().unwrap().len();
+            if let Some(en) = self.engine.as_mut() {
+                en.play(cursor, 0..len, false);
+            }
+        }
+        if let Some(en) = self.engine.as_mut() {
+            en.set_paused(false);
+            let speed = self.settings.scan_speed;
+            en.set_speed(if forward { speed } else { -speed });
+        }
+        self.scan = Some(Scan { key, resume });
+    }
+
+    pub fn scan_end(&mut self, key: i32) {
+        let Some(scan) = self.scan.take_if(|s| s.key == key) else { return };
+        if let Some(en) = self.engine.as_mut() {
+            en.set_speed(1.0);
+        }
+        if !scan.resume {
+            let pos = self.here();
+            if let Some(en) = self.engine.as_mut() {
+                en.stop();
+            }
+            if let Some(d) = self.doc.as_mut() {
+                d.set_cursor(pos);
+            }
+            let t = self.fmt(pos);
+            self.say(&t);
+        }
+        self.update_status();
+    }
+
+    // ---- navigation ----
+
+    pub fn move_to(&mut self, frame: usize) {
+        self.move_to_quiet(frame, false);
+    }
+
+    /// Move the cursor (or seek playback). `quiet` suppresses the spoken
+    /// position, honouring "speak while seeking" for arrow-key moves.
+    fn move_to_quiet(&mut self, frame: usize, quiet: bool) {
+        if !self.need_doc() {
+            return;
+        }
+        let len = self.doc.as_ref().unwrap().len();
+        let f = frame.min(len);
+        if self.is_playing() {
+            // Seeking out of the selection plays on through the whole sound,
+            // so stop tying playback to the markers.
+            if self.play_sel.as_ref().is_some_and(|r| !r.contains(&f)) {
+                self.play_sel = None;
+            }
+            if let Some(en) = self.engine.as_mut() {
+                en.seek(f);
+            }
+        } else {
+            self.doc.as_mut().unwrap().set_cursor(f);
+        }
+        if !quiet {
+            let t = self.fmt(f);
+            self.say(&t);
+        }
+        self.update_status();
+    }
+
+    pub fn seek_steps(&mut self, steps: isize) {
+        if !self.need_doc() {
+            return;
+        }
+        let step = ZOOM_LEVELS[self.zoom].frames(self.rate()) as isize;
+        let target = (self.here() as isize + steps * step).max(0) as usize;
+        let quiet = !self.settings.speak_while_seeking;
+        self.move_to_quiet(target, quiet);
+    }
+
+    /// Apply new settings from the dialog and save them.
+    pub fn apply_settings(&mut self, new: Settings) {
+        let old = std::mem::replace(&mut self.settings, new.clone());
+        let s = new;
+        let mut notes: Vec<String> = Vec::new();
+
+        if s.device != old.device {
+            self.scan = None;
+            let result = match self.engine.as_mut() {
+                Some(en) => en.reconfigure(s.device.clone()),
+                None => Engine::new(s.device.clone()).map(|en| self.engine = Some(en)),
+            };
+            match result {
+                Ok(()) => {
+                    let en = self.engine.as_ref().unwrap();
+                    notes.push(if en.used_fallback {
+                        "Chosen device not found; using the default".into()
+                    } else {
+                        format!("Playing through {}", en.device_name)
+                    });
+                }
+                Err(e) => notes.push(format!("Could not open the audio device: {e}")),
+            }
+            self.sync_engine();
+        }
+        if s.speech_backend != old.speech_backend {
+            self.speech.set_backend(s.speech_backend.clone());
+        }
+        if old.save_format != s.save_format {
+            self.save_format = s.save_format;
+        }
+        if let Some(d) = self.doc.as_mut() {
+            d.undo_limit = s.undo_limit;
+        }
+        self.update_play_labels();
+        let failed_save = s.save().err();
+        // Enable speech last so turning it on is confirmed aloud, and turning
+        // it off is confirmed before going quiet.
+        let speech_on = s.speech_enabled;
+        if !speech_on {
+            self.speech.say("Speech off");
+        }
+        self.speech.set_enabled(speech_on);
+        if let Some(e) = failed_save {
+            notes.push(format!("Settings could not be saved: {e}"));
+        }
+        self.update_status();
+        let msg = if notes.is_empty() { "Settings saved".to_string() } else { notes.join(". ") };
+        self.speech.speak(&msg, Priority::Interrupt);
+    }
+
+    pub fn zoom(&mut self, finer: bool) {
+        let z = if finer { self.zoom.saturating_sub(1) } else { (self.zoom + 1).min(ZOOM_LEVELS.len() - 1) };
+        self.zoom = z;
+        let t = time::describe_step(ZOOM_LEVELS[z]);
+        self.say(&t);
+        self.update_status();
+    }
+
+    pub fn mark_start(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        let h = self.here();
+        let d = self.doc.as_mut().unwrap();
+        d.set_start(h);
+        let sel = d.selection();
+        let msg = format!("Start {}, selection {}", self.fmt(sel.start), self.fmt(sel.len()));
+        self.say(&msg);
+        self.update_status();
+    }
+
+    pub fn mark_end(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        let h = self.here();
+        let d = self.doc.as_mut().unwrap();
+        d.set_end(h);
+        let sel = d.selection();
+        let msg = format!("Finish {}, selection {}", self.fmt(sel.end), self.fmt(sel.len()));
+        self.say(&msg);
+        self.update_status();
+    }
+
+    /// Shift+Left/Right: move the start marker by the zoom step. It stops at
+    /// the finish marker rather than pushing it.
+    pub fn nudge_start(&mut self, steps: isize) {
+        if !self.need_doc() {
+            return;
+        }
+        let step = ZOOM_LEVELS[self.zoom].frames(self.rate()) as isize;
+        let d = self.doc.as_mut().unwrap();
+        let sel = d.selection();
+        let f = (sel.start as isize + steps * step).clamp(0, sel.end as isize) as usize;
+        d.set_selection(f, sel.end);
+        if self.settings.speak_marker_nudge {
+            let msg = format!("Start {}", self.fmt(f));
+            self.say(&msg);
+        }
+        self.update_status();
+    }
+
+    /// Ctrl+Shift+Left/Right: move the finish marker by the zoom step. It
+    /// stops at the start marker and the end of the sound.
+    pub fn nudge_end(&mut self, steps: isize) {
+        if !self.need_doc() {
+            return;
+        }
+        let step = ZOOM_LEVELS[self.zoom].frames(self.rate()) as isize;
+        let d = self.doc.as_mut().unwrap();
+        let sel = d.selection();
+        let f = (sel.end as isize + steps * step).clamp(sel.start as isize, d.len() as isize) as usize;
+        d.set_selection(sel.start, f);
+        if self.settings.speak_marker_nudge {
+            let msg = format!("Finish {}", self.fmt(f));
+            self.say(&msg);
+        }
+        self.update_status();
+    }
+
+    pub fn speak_info(&mut self, what: u8) {
+        if !self.need_doc() {
+            return;
+        }
+        let d = self.doc.as_ref().unwrap();
+        let sel = d.selection();
+        let msg = match what {
+            1 => self.fmt(self.here()),
+            2 => format!("Start {}", self.fmt(sel.start)),
+            3 => format!("Finish {}", self.fmt(sel.end)),
+            4 => {
+                if sel.is_empty() {
+                    "No selection".into()
+                } else {
+                    format!("Selection {}", self.fmt(sel.len()))
+                }
+            }
+            5 => format!(
+                "{}{}, {}, {} hertz, {}",
+                d.title(),
+                if d.modified { ", modified" } else { "" },
+                self.fmt(d.len()),
+                d.rate(),
+                match d.channels() {
+                    1 => "mono".to_string(),
+                    2 => "stereo".to_string(),
+                    n => format!("{n} channels"),
+                },
+            ),
+            _ => {
+                let peaks = d.audio().peak(d.target_range());
+                let names = ["left", "right"];
+                if peaks.len() == 1 {
+                    format!("Peak {}", time::db_text(peaks[0]))
+                } else {
+                    peaks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let n = names.get(i).map_or_else(|| format!("channel {}", i + 1), |s| s.to_string());
+                            format!("{n} {}", time::db_text(*p))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            }
+        };
+        self.say(&msg);
+    }
+
+    // ---- editing ----
+
+    pub fn stop_for_edit(&mut self) {
+        if let Some(en) = self.engine.as_mut() {
+            en.stop();
+        }
+        self.scan = None;
+    }
+
+    pub fn undo(&mut self, redo: bool) {
+        if !self.need_doc() {
+            return;
+        }
+        self.stop_for_edit();
+        let d = self.doc.as_mut().unwrap();
+        let r = if redo { d.redo() } else { d.undo() };
+        match r {
+            Some(label) => self.edited(&format!("{} {label}", if redo { "Redo" } else { "Undo" })),
+            None => self.say(if redo { "Nothing to redo" } else { "Nothing to undo" }),
+        }
+    }
+
+    pub fn copy(&mut self, cut: bool) {
+        if !self.need_doc() {
+            return;
+        }
+        if cut {
+            self.stop_for_edit();
+        }
+        let d = self.doc.as_mut().unwrap();
+        let clip = if cut { d.cut() } else { d.copy() };
+        match clip {
+            Some(c) => {
+                let len = self.fmt(c.len());
+                self.clipboard = Some(c);
+                self.edited(&format!("{} {len}", if cut { "Cut" } else { "Copied" }));
+            }
+            None => self.say("No selection"),
+        }
+    }
+
+    pub fn paste(&mut self, mix: bool) {
+        if !self.need_doc() {
+            return;
+        }
+        let Some(clip) = self.clipboard.clone() else {
+            self.say("Clipboard is empty");
+            return;
+        };
+        self.stop_for_edit();
+        let d = self.doc.as_mut().unwrap();
+        if mix {
+            d.mix_paste(&clip, 1.0);
+        } else {
+            d.paste(&clip);
+        }
+        let len = self.fmt(clip.len());
+        self.edited(&format!("{} {len}", if mix { "Mixed" } else { "Pasted" }));
+    }
+
+    pub fn delete(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        self.stop_for_edit();
+        if self.doc.as_mut().unwrap().delete() {
+            self.edited("Deleted");
+        } else {
+            self.say("No selection");
+        }
+    }
+
+    pub fn trim(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        self.stop_for_edit();
+        if self.doc.as_mut().unwrap().trim() {
+            let len = self.fmt(self.doc.as_ref().unwrap().len());
+            self.edited(&format!("Trimmed to {len}"));
+        } else {
+            self.say("No selection");
+        }
+    }
+
+    pub fn select(&mut self, all: bool) {
+        if !self.need_doc() {
+            return;
+        }
+        let d = self.doc.as_mut().unwrap();
+        if all {
+            d.select_all();
+        } else {
+            d.select_none();
+        }
+        let sel_len = d.selection().len();
+        let len = self.fmt(sel_len);
+        self.update_status();
+        self.say(&if all { format!("Selected all, {len}") } else { "Selection cleared".into() });
+    }
+}
+
+// ------------------------------------------------------------- file actions
+
+/// Ask to save unsaved changes. Returns false if the user cancelled.
+pub fn confirm_discard() -> bool {
+    let Some((frame, modified, title)) =
+        with(|s| (s.frame, s.doc.as_ref().is_some_and(|d| d.modified), s.doc.as_ref().map(Document::title)))
+    else {
+        return true;
+    };
+    if !modified {
+        return true;
+    }
+    let msg = format!("Save changes to {}?", title.unwrap_or_default());
+    let r = MessageDialog::builder(&frame, &msg, "FastEdit")
+        .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::Cancel | MessageDialogStyle::IconQuestion)
+        .build()
+        .show_modal();
+    if r == ID_YES {
+        return save(false);
+    }
+    r == ID_NO
+}
+
+pub fn open_file() {
+    if !confirm_discard() {
+        return;
+    }
+    let Some(frame) = with(|s| s.frame) else { return };
+    let dlg = FileDialog::builder(&frame)
+        .with_message("Open sound")
+        .with_wildcard(io::OPEN_WILDCARD)
+        .with_style(FileDialogStyle::Open | FileDialogStyle::FileMustExist)
+        .build();
+    if dlg.show_modal() != ID_OK {
+        return;
+    }
+    if let Some(p) = dlg.get_path() {
+        open_path(PathBuf::from(p));
+    }
+}
+
+pub fn open_path(path: PathBuf) {
+    with(|s| {
+        s.stop_for_edit();
+        s.say("Loading");
+    });
+    let _busy = BusyCursor::new(None);
+    let result = io::load(&path);
+    with(|s| match result {
+        Ok(audio) => {
+            let doc = Document::new(audio, Some(path));
+            let msg = format!(
+                "{}, {}, {} hertz, {}",
+                doc.title(),
+                s.fmt_len(&doc),
+                doc.rate(),
+                if doc.channels() == 1 { "mono".into() } else { format!("{} channels", doc.channels()) }
+            );
+            s.set_doc(doc);
+            s.say(&msg);
+        }
+        Err(e) => s.say(&format!("Could not open {}: {e}", path.display())),
+    });
+}
+
+impl App {
+    fn fmt_len(&self, d: &Document) -> String {
+        time::format_frames(d.len(), d.rate(), self.settings.time_format)
+    }
+}
+
+fn is_wav(p: &std::path::Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("wave"))
+}
+
+/// Save the document. `ask` forces a Save As dialog. Returns true on success.
+pub fn save(ask: bool) -> bool {
+    let Some((frame, path, fmt)) = with(|s| (s.frame, s.doc.as_ref().and_then(|d| d.path.clone()), s.save_format))
+    else {
+        return false;
+    };
+    if with(|s| s.need_doc()) != Some(true) {
+        return false;
+    }
+    let target = match path {
+        Some(p) if !ask && is_wav(&p) => Some((p, fmt)),
+        _ => ask_save_path(&frame, "Save sound as", fmt),
+    };
+    let Some((target, fmt)) = target else { return false };
+    let audio = with(|s| s.doc.as_ref().unwrap().audio().clone()).unwrap();
+    let _busy = BusyCursor::new(None);
+    let r = io::save_wav(&target, &audio, fmt);
+    with(|s| match r {
+        Ok(()) => {
+            s.save_format = fmt;
+            let d = s.doc.as_mut().unwrap();
+            d.path = Some(target.clone());
+            d.modified = false;
+            s.refresh();
+            s.say("Saved");
+            true
+        }
+        Err(e) => {
+            s.say(&format!("Save failed: {e}"));
+            false
+        }
+    })
+    .unwrap_or(false)
+}
+
+pub fn save_selection() {
+    let Some((frame, fmt, clip)) = with(|s| (s.frame, s.save_format, s.doc.as_ref().and_then(Document::copy))) else {
+        return;
+    };
+    let Some(clip) = clip else {
+        with(|s| s.say("No selection"));
+        return;
+    };
+    let Some((target, fmt)) = ask_save_path(&frame, "Save selection as", fmt) else { return };
+    let r = io::save_wav(&target, &clip, fmt);
+    with(|s| match r {
+        Ok(()) => s.say("Selection saved"),
+        Err(e) => s.say(&format!("Save failed: {e}")),
+    });
+}
+
+fn ask_save_path(frame: &Frame, title: &str, fmt: WavFormat) -> Option<(PathBuf, WavFormat)> {
+    let wildcard = WavFormat::ALL.iter().map(|f| format!("{}|*.wav", f.label())).collect::<Vec<_>>().join("|");
+    let dlg = FileDialog::builder(frame)
+        .with_message(title)
+        .with_wildcard(&wildcard)
+        .with_style(FileDialogStyle::Save | FileDialogStyle::OverwritePrompt)
+        .build();
+    dlg.set_filter_index(WavFormat::ALL.iter().position(|f| *f == fmt).unwrap_or(1) as i32);
+    if dlg.show_modal() != ID_OK {
+        return None;
+    }
+    let mut p = PathBuf::from(dlg.get_path()?);
+    if !is_wav(&p) {
+        p.set_extension("wav");
+    }
+    let fmt = WavFormat::ALL.get(dlg.get_filter_index().max(0) as usize).copied().unwrap_or(fmt);
+    Some((p, fmt))
+}

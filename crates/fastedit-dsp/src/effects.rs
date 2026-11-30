@@ -1,0 +1,953 @@
+//! The effect set. Each effect is a unit struct implementing [`Effect`] plus
+//! a processor. Delay buffers are sized for the parameter maximum at
+//! creation so live parameter changes never allocate.
+
+use std::f32::consts::{PI, TAU};
+
+use crate::biquad::{Cascade, Coefs, Shape, butterworth_q};
+use crate::fastplay::basic as fp;
+use crate::{Category, Ctx, Effect, ParamSpec, Processor, Render, db_to_gain};
+
+/// All effects, in menu order within each category.
+pub fn registry() -> &'static [&'static dyn Effect] {
+    &[
+        // Volume
+        &ChangeVolume,
+        &FadeIn,
+        &FadeOut,
+        &Maximize,
+        &Silence,
+        &fp::AutoGain,
+        // Filter
+        &LowPass,
+        &HighPass,
+        &BandPass,
+        &Notch,
+        &fp::Equalizer,
+        &DcOffset,
+        // Dynamics
+        &fp::Compressor,
+        &Limiter,
+        &NoiseGate,
+        // Delay (FastPlay's echo and both of its reverbs)
+        &fp::Echo,
+        &crate::fastplay::reverb::Reverb,
+        &crate::fastplay::efx::RoomReverb,
+        // Modulation
+        &Flanger,
+        &Chorus,
+        &Tremolo,
+        // Distortion
+        &Distortion,
+        // Channel
+        &Pan,
+        &fp::StereoWidth,
+        &fp::ReduceVocals,
+        &ChannelMixer,
+        &SwapChannels,
+        &MixToMono,
+        // Special
+        &Invert,
+        &Reverse,
+    ]
+}
+
+/// One-pole parameter smoother (~10 ms) to avoid zipper noise when
+/// parameters change during preview.
+#[derive(Clone, Copy)]
+struct Smooth {
+    cur: f32,
+    target: f32,
+    k: f32,
+}
+
+impl Smooth {
+    fn new(v: f32, rate: f32) -> Self {
+        Self { cur: v, target: v, k: 1.0 - (-1.0 / (0.01 * rate)).exp() }
+    }
+    fn set(&mut self, v: f32) {
+        self.target = v;
+    }
+    #[inline]
+    fn next(&mut self) -> f32 {
+        self.cur += (self.target - self.cur) * self.k;
+        self.cur
+    }
+    fn snap(&mut self) {
+        self.cur = self.target;
+    }
+}
+
+fn ms_coef(ms: f32, rate: f32) -> f32 {
+    if ms <= 0.0 { 1.0 } else { 1.0 - (-1.0 / (ms * 0.001 * rate)).exp() }
+}
+
+macro_rules! effect_meta {
+    ($ty:ident, $id:literal, $name:literal, $cat:ident) => {
+        fn id(&self) -> &'static str {
+            $id
+        }
+        fn name(&self) -> &'static str {
+            $name
+        }
+        fn category(&self) -> Category {
+            Category::$cat
+        }
+    };
+}
+
+/// Processor that does nothing (offline effects).
+struct NoOp;
+impl Processor for NoOp {
+    fn set_params(&mut self, _: &[f32]) {}
+    fn reset(&mut self) {}
+    fn process(&mut self, _: u64, _: &mut [&mut [f32]]) {}
+}
+
+// ===================================================================== Volume
+
+pub struct ChangeVolume;
+static VOLUME_PARAMS: [ParamSpec; 1] = [ParamSpec::number("gain", "Volume change", "dB", -60.0, 40.0, 0.0, 0.5, 1)];
+
+struct GainProc {
+    g: Smooth,
+    db_offset: f32,
+}
+impl Processor for GainProc {
+    fn set_params(&mut self, p: &[f32]) {
+        self.g.set(db_to_gain(p[0] + self.db_offset));
+    }
+    fn reset(&mut self) {
+        self.g.snap();
+    }
+    fn process(&mut self, _pos: u64, bufs: &mut [&mut [f32]]) {
+        let n = bufs[0].len();
+        for i in 0..n {
+            let g = self.g.next();
+            for b in bufs.iter_mut() {
+                b[i] *= g;
+            }
+        }
+    }
+}
+
+impl Effect for ChangeVolume {
+    effect_meta!(ChangeVolume, "volume", "Change &Volume...", Volume);
+    fn params(&self) -> &'static [ParamSpec] {
+        &VOLUME_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        Box::new(GainProc { g: Smooth::new(db_to_gain(p[0]), ctx.rate), db_offset: 0.0 })
+    }
+}
+
+const FADE_CURVES: &[&str] = &["Linear", "Equal power", "Logarithmic"];
+
+fn fade_shape(curve: usize, t: f32, from: f32, to: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    match curve {
+        1 => from + (to - from) * (t * PI / 2.0).sin(),
+        2 => {
+            // Interpolate in dB between the endpoints (floor -60 dB).
+            let a = crate::gain_to_db(from.max(0.001));
+            let b = crate::gain_to_db(to.max(0.001));
+            let g = db_to_gain(a + (b - a) * t);
+            // Make the silent end exactly silent.
+            if (t >= 1.0 && to == 0.0) || (t <= 0.0 && from == 0.0) { 0.0 } else { g }
+        }
+        _ => from + (to - from) * t,
+    }
+}
+
+struct FadeProc {
+    fade_in: bool,
+    level: f32,
+    curve: usize,
+    len: u64,
+}
+impl Processor for FadeProc {
+    fn set_params(&mut self, p: &[f32]) {
+        self.level = p[0] / 100.0;
+        self.curve = p[1] as usize;
+    }
+    fn reset(&mut self) {}
+    fn process(&mut self, pos: u64, bufs: &mut [&mut [f32]]) {
+        let n = bufs[0].len();
+        let len = self.len.max(1) as f32;
+        for i in 0..n {
+            let t = (pos + i as u64) as f32 / len;
+            let g = if self.fade_in {
+                fade_shape(self.curve, t, self.level, 1.0)
+            } else {
+                fade_shape(self.curve, t, 1.0, self.level)
+            };
+            for b in bufs.iter_mut() {
+                b[i] *= g;
+            }
+        }
+    }
+}
+
+pub struct FadeIn;
+static FADE_IN_PARAMS: [ParamSpec; 2] = [
+    ParamSpec::number("level", "Initial volume", "%", 0.0, 100.0, 0.0, 1.0, 0),
+    ParamSpec::choice("curve", "Curve", FADE_CURVES, 0),
+];
+impl Effect for FadeIn {
+    effect_meta!(FadeIn, "fade_in", "Fade &In...", Volume);
+    fn params(&self) -> &'static [ParamSpec] {
+        &FADE_IN_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let mut f = FadeProc { fade_in: true, level: 0.0, curve: 0, len: ctx.range_len };
+        f.set_params(p);
+        Box::new(f)
+    }
+}
+
+pub struct FadeOut;
+static FADE_OUT_PARAMS: [ParamSpec; 2] = [
+    ParamSpec::number("level", "Final volume", "%", 0.0, 100.0, 0.0, 1.0, 0),
+    ParamSpec::choice("curve", "Curve", FADE_CURVES, 0),
+];
+impl Effect for FadeOut {
+    effect_meta!(FadeOut, "fade_out", "Fade &Out...", Volume);
+    fn params(&self) -> &'static [ParamSpec] {
+        &FADE_OUT_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let mut f = FadeProc { fade_in: false, level: 0.0, curve: 0, len: ctx.range_len };
+        f.set_params(p);
+        Box::new(f)
+    }
+}
+
+pub struct Maximize;
+static MAXIMIZE_PARAMS: [ParamSpec; 1] = [ParamSpec::number("peak", "Peak level", "dB", -40.0, 0.0, -1.0, 0.1, 1)];
+impl Effect for Maximize {
+    effect_meta!(Maximize, "maximize", "&Maximize Volume...", Volume);
+    fn params(&self) -> &'static [ParamSpec] {
+        &MAXIMIZE_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let peak = ctx.peak.iter().cloned().fold(0.0f32, f32::max);
+        let offset = if peak > 1e-9 { -crate::gain_to_db(peak) } else { 0.0 };
+        Box::new(GainProc { g: Smooth::new(db_to_gain(p[0] + offset), ctx.rate), db_offset: offset })
+    }
+}
+
+pub struct Silence;
+struct SilenceProc;
+impl Processor for SilenceProc {
+    fn set_params(&mut self, _: &[f32]) {}
+    fn reset(&mut self) {}
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        for b in bufs.iter_mut() {
+            b.fill(0.0);
+        }
+    }
+}
+impl Effect for Silence {
+    effect_meta!(Silence, "silence", "&Silence", Volume);
+    fn create(&self, _: &Ctx, _: &[f32]) -> Box<dyn Processor> {
+        Box::new(SilenceProc)
+    }
+}
+
+// ===================================================================== Filter
+
+const SLOPES: &[&str] = &["12 dB per octave", "24 dB per octave", "48 dB per octave"];
+
+struct PassProc {
+    high: bool,
+    rate: f64,
+    bank: Cascade,
+}
+impl PassProc {
+    fn design(&mut self, freq: f32, slope: usize) {
+        let stages = [1, 2, 4][slope.min(2)];
+        self.bank.stages = stages;
+        for k in 0..stages {
+            let q = butterworth_q(stages, k);
+            let shape = if self.high { Shape::HighPass } else { Shape::LowPass };
+            self.bank.coefs[k] = Coefs::new(shape, self.rate, freq as f64, q);
+        }
+    }
+}
+impl Processor for PassProc {
+    fn set_params(&mut self, p: &[f32]) {
+        self.design(p[0], p[1] as usize);
+    }
+    fn reset(&mut self) {
+        self.bank.reset();
+    }
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        self.bank.process(bufs);
+    }
+}
+
+pub struct LowPass;
+static LOWPASS_PARAMS: [ParamSpec; 2] = [
+    ParamSpec::number("freq", "Cutoff frequency", "Hz", 10.0, 22000.0, 5000.0, 10.0, 0),
+    ParamSpec::choice("slope", "Steepness", SLOPES, 1),
+];
+impl Effect for LowPass {
+    effect_meta!(LowPass, "lowpass", "&Low Pass...", Filter);
+    fn params(&self) -> &'static [ParamSpec] {
+        &LOWPASS_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let mut f = PassProc { high: false, rate: ctx.rate as f64, bank: Cascade::new() };
+        f.set_params(p);
+        Box::new(f)
+    }
+}
+
+pub struct HighPass;
+static HIGHPASS_PARAMS: [ParamSpec; 2] = [
+    ParamSpec::number("freq", "Cutoff frequency", "Hz", 10.0, 22000.0, 100.0, 10.0, 0),
+    ParamSpec::choice("slope", "Steepness", SLOPES, 1),
+];
+impl Effect for HighPass {
+    effect_meta!(HighPass, "highpass", "&High Pass...", Filter);
+    fn params(&self) -> &'static [ParamSpec] {
+        &HIGHPASS_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let mut f = PassProc { high: true, rate: ctx.rate as f64, bank: Cascade::new() };
+        f.set_params(p);
+        Box::new(f)
+    }
+}
+
+/// Single- or few-stage RBJ filter with a fixed shape builder.
+struct ShapeProc {
+    rate: f64,
+    bank: Cascade,
+    build: fn(&[f32]) -> [(Shape, f64, f64); 3],
+    stages: usize,
+}
+impl Processor for ShapeProc {
+    fn set_params(&mut self, p: &[f32]) {
+        let specs = (self.build)(p);
+        self.bank.stages = self.stages;
+        for (k, (shape, f, q)) in specs.iter().take(self.stages).enumerate() {
+            self.bank.coefs[k] = Coefs::new(*shape, self.rate, *f, *q);
+        }
+    }
+    fn reset(&mut self) {
+        self.bank.reset();
+    }
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        self.bank.process(bufs);
+    }
+}
+
+fn shape_proc(ctx: &Ctx, p: &[f32], stages: usize, build: fn(&[f32]) -> [(Shape, f64, f64); 3]) -> Box<dyn Processor> {
+    let mut f = ShapeProc { rate: ctx.rate as f64, bank: Cascade::new(), build, stages };
+    f.set_params(p);
+    Box::new(f)
+}
+
+pub struct BandPass;
+static BANDPASS_PARAMS: [ParamSpec; 2] = [
+    ParamSpec::number("freq", "Center frequency", "Hz", 20.0, 20000.0, 1000.0, 10.0, 0),
+    ParamSpec::number("bw", "Bandwidth", "octaves", 0.1, 6.0, 1.0, 0.1, 2),
+];
+fn bw_to_q(oct: f64) -> f64 {
+    let p = 2f64.powf(oct);
+    p.sqrt() / (p - 1.0)
+}
+impl Effect for BandPass {
+    effect_meta!(BandPass, "bandpass", "&Band Pass...", Filter);
+    fn params(&self) -> &'static [ParamSpec] {
+        &BANDPASS_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        // Two cascaded stages for a steeper skirt.
+        shape_proc(ctx, p, 2, |p| {
+            let q = bw_to_q(p[1] as f64);
+            let s = (Shape::BandPass, p[0] as f64, q);
+            [s, s, s]
+        })
+    }
+}
+
+pub struct Notch;
+static NOTCH_PARAMS: [ParamSpec; 2] = [
+    ParamSpec::number("freq", "Frequency", "Hz", 20.0, 20000.0, 60.0, 1.0, 1),
+    ParamSpec::number("q", "Q (sharpness)", "", 0.5, 100.0, 10.0, 0.5, 1),
+];
+impl Effect for Notch {
+    effect_meta!(Notch, "notch", "&Notch...", Filter);
+    fn params(&self) -> &'static [ParamSpec] {
+        &NOTCH_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        shape_proc(ctx, p, 1, |p| {
+            let s = (Shape::Notch, p[0] as f64, p[1] as f64);
+            [s, s, s]
+        })
+    }
+}
+
+pub struct DcOffset;
+impl Effect for DcOffset {
+    effect_meta!(DcOffset, "dc_offset", "Remove &DC Offset", Filter);
+    fn create(&self, ctx: &Ctx, _: &[f32]) -> Box<dyn Processor> {
+        shape_proc(ctx, &[], 1, |_| {
+            let s = (Shape::HighPass, 5.0, 0.707);
+            [s, s, s]
+        })
+    }
+}
+
+// =================================================================== Dynamics
+
+pub struct Limiter;
+static LIMIT_PARAMS: [ParamSpec; 3] = [
+    ParamSpec::number("ceiling", "Ceiling", "dB", -30.0, 0.0, -1.0, 0.1, 1),
+    ParamSpec::number("input", "Input gain", "dB", -12.0, 24.0, 0.0, 0.5, 1),
+    ParamSpec::number("release", "Release", "ms", 1.0, 1000.0, 50.0, 1.0, 0),
+];
+struct LimitProc {
+    rate: f32,
+    ceiling: f32,
+    input: Smooth,
+    rel: f32,
+    gain: f32,
+}
+impl Processor for LimitProc {
+    fn set_params(&mut self, p: &[f32]) {
+        self.ceiling = db_to_gain(p[0]);
+        self.input.set(db_to_gain(p[1]));
+        self.rel = ms_coef(p[2], self.rate);
+    }
+    fn reset(&mut self) {
+        self.gain = 1.0;
+        self.input.snap();
+    }
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        let n = bufs[0].len();
+        for i in 0..n {
+            let ig = self.input.next();
+            let peak = bufs.iter().fold(0.0f32, |m, b| m.max((b[i] * ig).abs()));
+            let need = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
+            // Instant attack guarantees no overs; smooth release.
+            if need < self.gain {
+                self.gain = need;
+            } else {
+                self.gain += (need - self.gain) * self.rel;
+            }
+            let g = ig * self.gain;
+            for b in bufs.iter_mut() {
+                b[i] = (b[i] * g).clamp(-self.ceiling, self.ceiling);
+            }
+        }
+    }
+}
+impl Effect for Limiter {
+    effect_meta!(Limiter, "limiter", "&Limiter...", Dynamics);
+    fn params(&self) -> &'static [ParamSpec] {
+        &LIMIT_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let mut l =
+            LimitProc { rate: ctx.rate, ceiling: 1.0, input: Smooth::new(db_to_gain(p[1]), ctx.rate), rel: 0.0, gain: 1.0 };
+        l.set_params(p);
+        Box::new(l)
+    }
+}
+
+pub struct NoiseGate;
+static GATE_PARAMS: [ParamSpec; 5] = [
+    ParamSpec::number("thresh", "Threshold", "dB", -90.0, 0.0, -50.0, 0.5, 1),
+    ParamSpec::number("floor", "Attenuation", "dB", -90.0, 0.0, -80.0, 1.0, 0),
+    ParamSpec::number("attack", "Attack", "ms", 0.1, 100.0, 1.0, 0.1, 1),
+    ParamSpec::number("hold", "Hold", "ms", 0.0, 2000.0, 50.0, 5.0, 0),
+    ParamSpec::number("release", "Release", "ms", 1.0, 3000.0, 150.0, 5.0, 0),
+];
+struct GateProc {
+    rate: f32,
+    thresh: f32,
+    floor: f32,
+    att: f32,
+    rel: f32,
+    hold: u32,
+    held: u32,
+    gain: f32,
+}
+impl Processor for GateProc {
+    fn set_params(&mut self, p: &[f32]) {
+        self.thresh = db_to_gain(p[0]);
+        self.floor = db_to_gain(p[1]);
+        self.att = ms_coef(p[2], self.rate);
+        self.hold = (p[3] * 0.001 * self.rate) as u32;
+        self.rel = ms_coef(p[4], self.rate);
+    }
+    fn reset(&mut self) {
+        self.gain = self.floor;
+        self.held = 0;
+    }
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        let n = bufs[0].len();
+        for i in 0..n {
+            let peak = bufs.iter().fold(0.0f32, |m, b| m.max(b[i].abs()));
+            let open = if peak >= self.thresh {
+                self.held = self.hold;
+                true
+            } else if self.held > 0 {
+                self.held -= 1;
+                true
+            } else {
+                false
+            };
+            let target = if open { 1.0 } else { self.floor };
+            let k = if target > self.gain { self.att } else { self.rel };
+            self.gain += (target - self.gain) * k;
+            for b in bufs.iter_mut() {
+                b[i] *= self.gain;
+            }
+        }
+    }
+}
+impl Effect for NoiseGate {
+    effect_meta!(NoiseGate, "noise_gate", "Noise &Gate...", Dynamics);
+    fn params(&self) -> &'static [ParamSpec] {
+        &GATE_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let mut g = GateProc { rate: ctx.rate, thresh: 0.0, floor: 0.0, att: 0.0, rel: 0.0, hold: 0, held: 0, gain: 1.0 };
+        g.set_params(p);
+        g.gain = 1.0;
+        Box::new(g)
+    }
+}
+
+// ====================================================================== Delay
+
+/// Power-of-two circular delay line.
+struct DelayLine {
+    buf: Vec<f32>,
+    mask: usize,
+    w: usize,
+}
+impl DelayLine {
+    fn new(max: usize) -> Self {
+        let n = (max + 4).next_power_of_two();
+        Self { buf: vec![0.0; n], mask: n - 1, w: 0 }
+    }
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+    }
+    #[inline]
+    fn read(&self, d: usize) -> f32 {
+        self.buf[(self.w.wrapping_sub(d)) & self.mask]
+    }
+    /// Fractional read with linear interpolation.
+    #[inline]
+    fn read_frac(&self, d: f32) -> f32 {
+        let di = d as usize;
+        let fr = d - di as f32;
+        let a = self.read(di);
+        let b = self.read(di + 1);
+        a + (b - a) * fr
+    }
+    #[inline]
+    fn push(&mut self, x: f32) {
+        self.w = (self.w + 1) & self.mask;
+        self.buf[self.w] = x;
+    }
+}
+
+// ================================================================= Modulation
+
+struct ModDelayProc {
+    rate: f32,
+    lines: Vec<DelayLine>,
+    base: f32,
+    depth: f32,
+    lfo_inc: f32,
+    phase: f32,
+    fb: f32,
+    mix: f32,
+    last: Vec<f32>,
+}
+impl Processor for ModDelayProc {
+    fn set_params(&mut self, p: &[f32]) {
+        self.base = p[0] * 0.001 * self.rate;
+        self.depth = p[1] * 0.001 * self.rate;
+        self.lfo_inc = p[2] / self.rate;
+        self.fb = p[3] / 100.0;
+        self.mix = p[4] / 100.0;
+    }
+    fn reset(&mut self) {
+        self.lines.iter_mut().for_each(DelayLine::clear);
+        self.last.fill(0.0);
+        self.phase = 0.0;
+    }
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        let n = bufs[0].len();
+        let nch = bufs.len();
+        for i in 0..n {
+            for (ch, b) in bufs.iter_mut().enumerate() {
+                // Offset LFO phase per channel for stereo movement.
+                let ph = self.phase + ch as f32 / nch.max(2) as f32 * 0.25;
+                let lfo = 0.5 - 0.5 * (TAU * ph).cos();
+                let d = (self.base + self.depth * lfo).max(1.0);
+                let line = &mut self.lines[ch];
+                let x = b[i];
+                let y = line.read_frac(d);
+                line.push(x + y * self.fb);
+                self.last[ch] = y;
+                b[i] = x * (1.0 - self.mix * 0.5) + y * self.mix;
+            }
+            self.phase += self.lfo_inc;
+            if self.phase >= 1.0 {
+                self.phase -= 1.0;
+            }
+        }
+    }
+}
+const MOD_MAX_MS: f32 = 50.0 + 25.0;
+fn mod_delay(ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+    let max = (MOD_MAX_MS * 0.001 * ctx.rate) as usize + 4;
+    let mut m = ModDelayProc {
+        rate: ctx.rate,
+        lines: (0..ctx.channels).map(|_| DelayLine::new(max)).collect(),
+        base: 0.0,
+        depth: 0.0,
+        lfo_inc: 0.0,
+        phase: 0.0,
+        fb: 0.0,
+        mix: 0.0,
+        last: vec![0.0; ctx.channels],
+    };
+    m.set_params(p);
+    Box::new(m)
+}
+
+pub struct Flanger;
+static FLANGER_PARAMS: [ParamSpec; 5] = [
+    ParamSpec::number("delay", "Delay", "ms", 0.1, 50.0, 1.0, 0.1, 1),
+    ParamSpec::number("depth", "Depth", "ms", 0.0, 25.0, 3.0, 0.1, 1),
+    ParamSpec::number("rate", "Rate", "Hz", 0.01, 10.0, 0.25, 0.01, 2),
+    ParamSpec::number("fb", "Feedback", "%", -95.0, 95.0, 60.0, 1.0, 0),
+    ParamSpec::number("mix", "Mix", "%", 0.0, 100.0, 70.0, 1.0, 0),
+];
+impl Effect for Flanger {
+    effect_meta!(Flanger, "flanger", "&Flanger...", Modulation);
+    fn params(&self) -> &'static [ParamSpec] {
+        &FLANGER_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        mod_delay(ctx, p)
+    }
+}
+
+pub struct Chorus;
+static CHORUS_PARAMS: [ParamSpec; 5] = [
+    ParamSpec::number("delay", "Delay", "ms", 0.1, 50.0, 20.0, 0.1, 1),
+    ParamSpec::number("depth", "Depth", "ms", 0.0, 25.0, 5.0, 0.1, 1),
+    ParamSpec::number("rate", "Rate", "Hz", 0.01, 10.0, 0.8, 0.01, 2),
+    ParamSpec::number("fb", "Feedback", "%", -95.0, 95.0, 0.0, 1.0, 0),
+    ParamSpec::number("mix", "Mix", "%", 0.0, 100.0, 50.0, 1.0, 0),
+];
+impl Effect for Chorus {
+    effect_meta!(Chorus, "chorus", "C&horus...", Modulation);
+    fn params(&self) -> &'static [ParamSpec] {
+        &CHORUS_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        mod_delay(ctx, p)
+    }
+}
+
+pub struct Tremolo;
+static TREMOLO_PARAMS: [ParamSpec; 3] = [
+    ParamSpec::number("rate", "Rate", "Hz", 0.1, 30.0, 5.0, 0.1, 1),
+    ParamSpec::number("depth", "Depth", "%", 0.0, 100.0, 50.0, 1.0, 0),
+    ParamSpec::choice("shape", "Shape", &["Sine", "Triangle", "Square"], 0),
+];
+struct TremoloProc {
+    rate: f32,
+    inc: f32,
+    depth: Smooth,
+    shape: usize,
+    phase: f32,
+}
+impl Processor for TremoloProc {
+    fn set_params(&mut self, p: &[f32]) {
+        self.inc = p[0] / self.rate;
+        self.depth.set(p[1] / 100.0);
+        self.shape = p[2] as usize;
+    }
+    fn reset(&mut self) {
+        self.phase = 0.0;
+    }
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        let n = bufs[0].len();
+        for i in 0..n {
+            let lfo = match self.shape {
+                1 => 1.0 - (2.0 * self.phase - 1.0).abs(),
+                2 => {
+                    if self.phase < 0.5 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.5 + 0.5 * (TAU * self.phase).sin(),
+            };
+            let g = 1.0 - self.depth.next() * (1.0 - lfo);
+            for b in bufs.iter_mut() {
+                b[i] *= g;
+            }
+            self.phase += self.inc;
+            if self.phase >= 1.0 {
+                self.phase -= 1.0;
+            }
+        }
+    }
+}
+impl Effect for Tremolo {
+    effect_meta!(Tremolo, "tremolo", "&Tremolo...", Modulation);
+    fn params(&self) -> &'static [ParamSpec] {
+        &TREMOLO_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let mut t = TremoloProc { rate: ctx.rate, inc: 0.0, depth: Smooth::new(p[1] / 100.0, ctx.rate), shape: 0, phase: 0.0 };
+        t.set_params(p);
+        Box::new(t)
+    }
+}
+
+// ================================================================= Distortion
+
+pub struct Distortion;
+static DIST_PARAMS: [ParamSpec; 4] = [
+    ParamSpec::number("drive", "Drive", "dB", 0.0, 48.0, 12.0, 0.5, 1),
+    ParamSpec::choice("type", "Type", &["Soft clip", "Hard clip", "Fold back"], 0),
+    ParamSpec::number("out", "Output gain", "dB", -36.0, 12.0, -6.0, 0.5, 1),
+    ParamSpec::number("mix", "Mix", "%", 0.0, 100.0, 100.0, 1.0, 0),
+];
+struct DistProc {
+    drive: Smooth,
+    kind: usize,
+    out: Smooth,
+    mix: f32,
+}
+impl Processor for DistProc {
+    fn set_params(&mut self, p: &[f32]) {
+        self.drive.set(db_to_gain(p[0]));
+        self.kind = p[1] as usize;
+        self.out.set(db_to_gain(p[2]));
+        self.mix = p[3] / 100.0;
+    }
+    fn reset(&mut self) {}
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        let n = bufs[0].len();
+        for i in 0..n {
+            let d = self.drive.next();
+            let o = self.out.next();
+            for b in bufs.iter_mut() {
+                let x = b[i];
+                let v = x * d;
+                let y = match self.kind {
+                    1 => v.clamp(-1.0, 1.0),
+                    2 => {
+                        let mut f = v;
+                        for _ in 0..8 {
+                            if f > 1.0 {
+                                f = 2.0 - f;
+                            } else if f < -1.0 {
+                                f = -2.0 - f;
+                            } else {
+                                break;
+                            }
+                        }
+                        f
+                    }
+                    _ => v.tanh(),
+                };
+                b[i] = (x * (1.0 - self.mix) + y * self.mix) * o;
+            }
+        }
+    }
+}
+impl Effect for Distortion {
+    effect_meta!(Distortion, "distortion", "&Distortion...", Distortion);
+    fn params(&self) -> &'static [ParamSpec] {
+        &DIST_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let mut d = DistProc {
+            drive: Smooth::new(db_to_gain(p[0]), ctx.rate),
+            kind: 0,
+            out: Smooth::new(db_to_gain(p[2]), ctx.rate),
+            mix: 1.0,
+        };
+        d.set_params(p);
+        Box::new(d)
+    }
+}
+
+// ==================================================================== Channel
+
+pub struct Pan;
+static PAN_PARAMS: [ParamSpec; 1] =
+    [ParamSpec::number("pan", "Pan (minus is left, plus is right)", "%", -100.0, 100.0, 0.0, 1.0, 0)];
+struct PanProc {
+    pan: Smooth,
+}
+impl Processor for PanProc {
+    fn set_params(&mut self, p: &[f32]) {
+        self.pan.set(p[0] / 100.0);
+    }
+    fn reset(&mut self) {}
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        if bufs.len() < 2 {
+            return;
+        }
+        let n = bufs[0].len();
+        for i in 0..n {
+            let p = self.pan.next();
+            // Balance law: the far side attenuates, centre is unity.
+            let (gl, gr) = if p >= 0.0 { (1.0 - p, 1.0) } else { (1.0, 1.0 + p) };
+            bufs[0][i] *= gl;
+            bufs[1][i] *= gr;
+        }
+    }
+}
+impl Effect for Pan {
+    effect_meta!(Pan, "pan", "&Pan...", Channel);
+    fn params(&self) -> &'static [ParamSpec] {
+        &PAN_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        Box::new(PanProc { pan: Smooth::new(p[0] / 100.0, ctx.rate) })
+    }
+}
+
+pub struct ChannelMixer;
+static MIXER_PARAMS: [ParamSpec; 4] = [
+    ParamSpec::number("ll", "Left to left", "%", -200.0, 200.0, 100.0, 1.0, 0),
+    ParamSpec::number("rl", "Right to left", "%", -200.0, 200.0, 0.0, 1.0, 0),
+    ParamSpec::number("lr", "Left to right", "%", -200.0, 200.0, 0.0, 1.0, 0),
+    ParamSpec::number("rr", "Right to right", "%", -200.0, 200.0, 100.0, 1.0, 0),
+];
+struct MixerProc {
+    m: [Smooth; 4],
+}
+impl Processor for MixerProc {
+    fn set_params(&mut self, p: &[f32]) {
+        for (s, v) in self.m.iter_mut().zip(p) {
+            s.set(v / 100.0);
+        }
+    }
+    fn reset(&mut self) {}
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        if bufs.len() < 2 {
+            return;
+        }
+        let n = bufs[0].len();
+        for i in 0..n {
+            let [ll, rl, lr, rr] = [self.m[0].next(), self.m[1].next(), self.m[2].next(), self.m[3].next()];
+            let (l, r) = (bufs[0][i], bufs[1][i]);
+            bufs[0][i] = l * ll + r * rl;
+            bufs[1][i] = l * lr + r * rr;
+        }
+    }
+}
+impl Effect for ChannelMixer {
+    effect_meta!(ChannelMixer, "channel_mixer", "Channel &Mixer...", Channel);
+    fn params(&self) -> &'static [ParamSpec] {
+        &MIXER_PARAMS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        Box::new(MixerProc { m: [0, 1, 2, 3].map(|i| Smooth::new(p[i] / 100.0, ctx.rate)) })
+    }
+}
+
+pub struct SwapChannels;
+struct SwapProc;
+impl Processor for SwapProc {
+    fn set_params(&mut self, _: &[f32]) {}
+    fn reset(&mut self) {}
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        if let [l, r, ..] = bufs {
+            l.swap_with_slice(r);
+        }
+    }
+}
+impl Effect for SwapChannels {
+    effect_meta!(SwapChannels, "swap", "&Swap Left and Right", Channel);
+    fn create(&self, _: &Ctx, _: &[f32]) -> Box<dyn Processor> {
+        Box::new(SwapProc)
+    }
+}
+
+pub struct MixToMono;
+struct MonoProc;
+impl Processor for MonoProc {
+    fn set_params(&mut self, _: &[f32]) {}
+    fn reset(&mut self) {}
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        let nch = bufs.len();
+        if nch < 2 {
+            return;
+        }
+        let n = bufs[0].len();
+        let k = 1.0 / nch as f32;
+        for i in 0..n {
+            let m = bufs.iter().map(|b| b[i]).sum::<f32>() * k;
+            for b in bufs.iter_mut() {
+                b[i] = m;
+            }
+        }
+    }
+}
+impl Effect for MixToMono {
+    effect_meta!(MixToMono, "mono", "Mix to M&ono", Channel);
+    fn create(&self, _: &Ctx, _: &[f32]) -> Box<dyn Processor> {
+        Box::new(MonoProc)
+    }
+}
+
+// ==================================================================== Special
+
+pub struct Invert;
+struct InvertProc;
+impl Processor for InvertProc {
+    fn set_params(&mut self, _: &[f32]) {}
+    fn reset(&mut self) {}
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        for b in bufs.iter_mut() {
+            for s in b.iter_mut() {
+                *s = -*s;
+            }
+        }
+    }
+}
+impl Effect for Invert {
+    effect_meta!(Invert, "invert", "&Invert", Special);
+    fn create(&self, _: &Ctx, _: &[f32]) -> Box<dyn Processor> {
+        Box::new(InvertProc)
+    }
+}
+
+pub struct Reverse;
+impl Effect for Reverse {
+    effect_meta!(Reverse, "reverse", "&Reverse", Special);
+    fn render(&self) -> Render {
+        Render::Offline
+    }
+    fn create(&self, _: &Ctx, _: &[f32]) -> Box<dyn Processor> {
+        Box::new(NoOp)
+    }
+    fn offline(&self, input: &mut [Vec<f32>], _: &[f32]) {
+        for c in input {
+            c.reverse();
+        }
+    }
+}

@@ -1,0 +1,9 @@
+﻿[package]
+name = "fastedit-speech"
+description = "Screen reader announcements for FastEdit, via the Prism speech library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+prismer = { version = "0.1.7", features = ["static"] }

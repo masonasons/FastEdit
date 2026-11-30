@@ -1,0 +1,49 @@
+//! Menu command identifiers.
+
+use wxdragon::prelude::Id;
+
+pub const NEW: Id = 1001;
+pub const OPEN: Id = 1002;
+pub const SAVE: Id = 1003;
+pub const SAVE_AS: Id = 1004;
+pub const SAVE_SELECTION_AS: Id = 1005;
+pub const EXIT: Id = 1009;
+
+pub const UNDO: Id = 1101;
+pub const REDO: Id = 1102;
+pub const CUT: Id = 1103;
+pub const COPY: Id = 1104;
+pub const PASTE: Id = 1105;
+pub const MIX_PASTE: Id = 1106;
+pub const DELETE: Id = 1107;
+pub const TRIM: Id = 1108;
+pub const SELECT_ALL: Id = 1109;
+pub const SELECT_NONE: Id = 1110;
+pub const SET_MARKERS: Id = 1111;
+pub const INSERT_SILENCE: Id = 1112;
+pub const MARK_START: Id = 1113;
+pub const MARK_END: Id = 1114;
+
+pub const PLAY1: Id = 1201;
+pub const PLAY2: Id = 1202;
+pub const PLAY3: Id = 1203;
+pub const PAUSE: Id = 1207;
+pub const STOP: Id = 1208;
+pub const GOTO: Id = 1209;
+
+pub const SPEAK_POSITION: Id = 1301;
+pub const SPEAK_START: Id = 1302;
+pub const SPEAK_END: Id = 1303;
+pub const SPEAK_LENGTH: Id = 1304;
+pub const SPEAK_INFO: Id = 1305;
+pub const SPEAK_PEAK: Id = 1306;
+pub const ZOOM_IN: Id = 1310;
+pub const ZOOM_OUT: Id = 1311;
+
+pub const SETTINGS: Id = 1350;
+
+pub const KEYS_HELP: Id = 1401;
+pub const ABOUT: Id = 1402;
+
+/// Effects occupy EFFECT_BASE + index into the registry.
+pub const EFFECT_BASE: Id = 5000;

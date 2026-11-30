@@ -1,0 +1,145 @@
+//! The Effect menu, laid out like GoldWave's: effects in alphabetical order
+//! at the top level, with Filter, Stereo and Volume submenus in their
+//! alphabetical places. Mnemonics follow GoldWave's where the effect exists
+//! there, and are unique within each menu.
+
+use wxdragon::prelude::*;
+
+use crate::ids;
+
+enum Entry {
+    /// Effect id (see `fastedit_dsp::registry`) and menu label.
+    Item(&'static str, &'static str),
+    Sub(&'static str, &'static [(&'static str, &'static str)]),
+}
+
+use Entry::{Item, Sub};
+
+const LAYOUT: &[Entry] = &[
+    Item("chorus", "C&horus..."),
+    Item("compressor", "&Compressor..."),
+    Item("distortion", "&Distortion..."),
+    Item("echo", "&Echo..."),
+    Sub(
+        "&Filter",
+        &[
+            ("dc_offset", "&Auto Offset Removal"),
+            ("bandpass", "&Bandpass..."),
+            ("notch", "Band&stop (Notch)..."),
+            ("equalizer", "&Equalizer..."),
+            ("highpass", "&Highpass..."),
+            ("lowpass", "&Lowpass..."),
+            ("noise_gate", "Noise &Gate..."),
+        ],
+    ),
+    Item("flanger", "Flan&ger..."),
+    Item("invert", "&Invert"),
+    Item("limiter", "&Limiter..."),
+    Item("reverb", "Re&verb..."),
+    Item("reverse", "&Reverse"),
+    Item("room_reverb", "R&oom Reverb..."),
+    Sub(
+        "&Stereo",
+        &[
+            ("channel_mixer", "&Channel Mixer..."),
+            ("mono", "Mix to &Mono"),
+            ("pan", "&Pan..."),
+            ("reduce_vocals", "&Reduce Vocals..."),
+            ("width", "Stereo &Width..."),
+            ("swap", "Swap &Left and Right"),
+        ],
+    ),
+    Item("tremolo", "&Tremolo..."),
+    Sub(
+        "Vol&ume",
+        &[
+            ("auto_gain", "&Auto Gain..."),
+            ("volume", "&Change Volume..."),
+            ("fade_in", "Fade &In..."),
+            ("fade_out", "Fade &Out..."),
+            ("maximize", "&Maximize Volume..."),
+            ("silence", "&Silence"),
+        ],
+    ),
+];
+
+/// Menu command id for the effect with this registry id.
+fn command_id(effect: &str) -> Option<i32> {
+    fastedit_dsp::registry().iter().position(|e| e.id() == effect).map(|i| ids::EFFECT_BASE + i as i32)
+}
+
+pub fn build() -> Menu {
+    let menu = Menu::builder().build();
+    for entry in LAYOUT {
+        match entry {
+            Item(id, label) => {
+                if let Some(cmd) = command_id(id) {
+                    menu.append(cmd, label, "", ItemKind::Normal);
+                }
+            }
+            Sub(label, items) => {
+                let sub = Menu::builder().build();
+                for (id, item) in *items {
+                    if let Some(cmd) = command_id(id) {
+                        sub.append(cmd, item, "", ItemKind::Normal);
+                    }
+                }
+                menu.append_submenu(sub, label, "");
+            }
+        }
+    }
+    menu
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn mnemonic(label: &str) -> Option<char> {
+        label.find('&').and_then(|i| label[i + 1..].chars().next()).map(|c| c.to_ascii_lowercase())
+    }
+
+    fn check_unique(labels: &[&str]) {
+        let mut seen = HashSet::new();
+        for l in labels {
+            let m = mnemonic(l).unwrap_or_else(|| panic!("{l} has no mnemonic"));
+            assert!(seen.insert(m), "duplicate mnemonic '{m}' at {l}");
+        }
+    }
+
+    #[test]
+    fn every_effect_appears_exactly_once() {
+        let mut listed = Vec::new();
+        for e in LAYOUT {
+            match e {
+                Item(id, _) => listed.push(*id),
+                Sub(_, items) => listed.extend(items.iter().map(|(id, _)| *id)),
+            }
+        }
+        let unique: HashSet<_> = listed.iter().collect();
+        assert_eq!(unique.len(), listed.len(), "an effect is listed twice");
+        for e in fastedit_dsp::registry() {
+            assert!(listed.contains(&e.id()), "{} is missing from the Effect menu", e.id());
+        }
+        for id in &listed {
+            assert!(command_id(id).is_some(), "{id} is not a registered effect");
+        }
+    }
+
+    #[test]
+    fn mnemonics_are_unique_per_menu() {
+        let top: Vec<&str> = LAYOUT
+            .iter()
+            .map(|e| match e {
+                Item(_, l) | Sub(l, _) => *l,
+            })
+            .collect();
+        check_unique(&top);
+        for e in LAYOUT {
+            if let Sub(_, items) = e {
+                check_unique(&items.iter().map(|(_, l)| *l).collect::<Vec<_>>());
+            }
+        }
+    }
+}

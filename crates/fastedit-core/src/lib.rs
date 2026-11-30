@@ -1,0 +1,10 @@
+//! FastEdit core: sample storage, document model, undo, file I/O.
+//! No UI or audio-device dependencies, so everything here is unit-testable.
+
+pub mod audio;
+pub mod document;
+pub mod io;
+pub mod time;
+
+pub use audio::{Audio, AudioBuilder};
+pub use document::{Document, Selection};

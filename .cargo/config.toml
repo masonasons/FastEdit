@@ -1,0 +1,17 @@
+# Build C/C++ dependencies (Prism via prism-sys, wxWidgets glue) with the
+# Visual Studio 2022 toolset. VS 18 Build Tools on this machine lack ATL,
+# which Prism's JAWS/SAPI/ZoomText backends need.
+#
+# CMAKE_GENERATOR pins CMake; for cc-rs and the linker, build from a VS 2022
+# environment: use `build.cmd` (wraps vcvars64.bat) instead of bare `cargo`.
+[env]
+CMAKE_GENERATOR = { value = "Visual Studio 17 2022", force = true }
+
+# Link the C/C++ runtime statically (/MT), so fastedit.exe runs on a clean
+# Windows install without the Visual C++ Redistributable. cc-rs and cmake-rs
+# follow this flag, so Prism and wxWidgets are built the same way.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
