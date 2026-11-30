@@ -10,4 +10,5 @@ if not exist "%VCVARS%" (
 )
 set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%USERPROFILE%\.cargo\bin;%PATH%"
 call "%VCVARS%" >nul || exit /b 1
+set "CMAKE_GENERATOR=Visual Studio 17 2022"
 cargo %*

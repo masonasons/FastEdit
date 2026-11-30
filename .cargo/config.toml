@@ -1,11 +1,9 @@
-# Build C/C++ dependencies (Prism via prism-sys, wxWidgets glue) with the
-# Visual Studio 2022 toolset. VS 18 Build Tools on this machine lack ATL,
-# which Prism's JAWS/SAPI/ZoomText backends need.
-#
-# CMAKE_GENERATOR pins CMake; for cc-rs and the linker, build from a VS 2022
-# environment: use `build.cmd` (wraps vcvars64.bat) instead of bare `cargo`.
-[env]
-CMAKE_GENERATOR = { value = "Visual Studio 17 2022", force = true }
+# Windows: build C/C++ dependencies (Prism via prism-sys, wxWidgets glue) with
+# the Visual Studio 2022 toolset. VS 18 Build Tools on that machine lack ATL,
+# which Prism's JAWS/SAPI/ZoomText backends need. `build.cmd` wraps
+# vcvars64.bat and sets CMAKE_GENERATOR="Visual Studio 17 2022"; it is not set
+# here because cargo's [env] can't be scoped per target and would break CMake
+# on macOS/Linux.
 
 # Link the C/C++ runtime statically (/MT), so fastedit.exe runs on a clean
 # Windows install without the Visual C++ Redistributable. cc-rs and cmake-rs

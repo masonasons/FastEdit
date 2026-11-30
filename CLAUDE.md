@@ -3,8 +3,9 @@
 A fast, **blind-first**, single-track audio editor in the spirit of GoldWave.
 Keyboard-driven, every action announced through the user's screen reader,
 native accessible dialogs. Cross-platform with no second-class OS: Windows
-(WASAPI shared), macOS (CoreAudio), Linux (PipeWire). Only Windows is built
-and tested so far.
+(WASAPI shared), macOS (CoreAudio), Linux (PipeWire). Windows is built and
+tested; macOS builds and launches as an app bundle (VoiceOver use not yet
+checked); Linux is not built yet.
 
 ## Workspace layout
 
@@ -21,8 +22,8 @@ and tested so far.
 
 - **Always use `build.cmd`**, never bare `cargo`. It loads the **Visual Studio
   2022** environment (vcvars64) and puts cargo on PATH. The VS 18 Build Tools
-  on this machine lack ATL, which Prism needs. `.cargo/config.toml` pins
-  `CMAKE_GENERATOR = "Visual Studio 17 2022"`.
+  on this machine lack ATL, which Prism needs. `build.cmd` also sets
+  `CMAKE_GENERATOR=Visual Studio 17 2022`.
   - `build.cmd build` — debug (`target\debug\fastedit.exe`)
   - `build.cmd build --release` — the exe to share (`target\release\fastedit.exe`)
   - `build.cmd test --workspace`
@@ -36,6 +37,15 @@ and tested so far.
   `build.cmd build` (and `--release` when the user is testing the release exe)
   before saying anything is ready. Check the exe timestamp.
 - The app is a GUI-subsystem exe in every build (no console).
+
+## Building (macOS)
+
+- `./build-mac.sh` builds release and assembles `target/release/FastEdit.app`
+  (Info.plist, ad-hoc codesign). `--debug` and `--universal` also available.
+  Plain `cargo build` / `cargo test --workspace` work too.
+- Don't put Windows-only settings in `.cargo/config.toml` `[env]` (it can't be
+  scoped per target): the VS CMake generator lives in `build.cmd` for that
+  reason.
 
 ## Rules learned the hard way
 
@@ -104,7 +114,7 @@ F1 keyboard help. Menus: File, Edit, Co&ntrol, View, Effe&cts, Options, Help.
 
 ## Roadmap / not done
 
-macOS and Linux builds; GPU waveform view for sighted collaborators;
+Linux build; checking the macOS app with VoiceOver; GPU waveform view for sighted collaborators;
 applying effects off the UI thread; system clipboard; FastPlay convolution
 and 3D audio (HRTF) ports; pitch/tempo; noise reduction; recording; multiple
 files; saving FLAC/MP3; keyboard remapping; effect preset saving.

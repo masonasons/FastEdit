@@ -20,9 +20,26 @@ build.cmd run -- path\to\file.wav
 `.cargo/config.toml` pins CMake to the "Visual Studio 17 2022" generator.
 Prism is linked statically, so `fastedit.exe` needs only the VC++ runtime.
 
-macOS/Linux: `cargo build`. Linux needs GTK 3, PipeWire, D-Bus and Speech
+## Building (macOS)
+
+Requires Rust, CMake and the Xcode command line tools.
+
+```
+./build-mac.sh              # release -> target/release/FastEdit.app
+./build-mac.sh --debug      # debug   -> target/debug/FastEdit.app
+./build-mac.sh --universal  # arm64 + x86_64 -> target/universal/FastEdit.app
+open target/release/FastEdit.app
+```
+
+The bundle is ad-hoc signed and links only system frameworks, so it can be
+copied to /Applications. It is not notarized: on another Mac, right-click >
+Open the first time. `cargo test --workspace` works as usual.
+
+## Building (Linux)
+
+`cargo build`. Linux needs GTK 3, PipeWire, D-Bus and Speech
 Dispatcher dev packages (`libgtk-3-dev libpipewire-0.3-dev libdbus-1-dev
-libspeechd-dev libclang-dev`). **Not yet built or tested on macOS or Linux.**
+libspeechd-dev libclang-dev`). **Not yet built or tested on Linux.**
 
 ## Architecture
 
