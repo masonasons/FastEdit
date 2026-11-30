@@ -466,10 +466,15 @@ impl App {
     /// (the cursor isn't moved), so Space again replays the same spot; Enter
     /// is the one that carries on from where you are.
     pub fn play_stop(&mut self) {
-        if self.is_playing() {
-            self.stop_with(false);
-        } else {
-            self.play(PlayMode::FromCursor);
+        match self.engine.as_ref().map(|e| e.state()) {
+            Some(PlayState::Playing) => self.stop_with(false),
+            // Paused (e.g. with Enter): carry on from where it paused.
+            Some(PlayState::Paused) => {
+                if let Some(en) = self.engine.as_mut() {
+                    en.set_paused(false);
+                }
+            }
+            _ => self.play(PlayMode::FromCursor),
         }
     }
 
