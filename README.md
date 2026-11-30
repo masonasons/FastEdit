@@ -37,9 +37,27 @@ Open the first time. `cargo test --workspace` works as usual.
 
 ## Building (Linux)
 
-`cargo build`. Linux needs GTK 3, PipeWire, D-Bus and Speech
-Dispatcher dev packages (`libgtk-3-dev libpipewire-0.3-dev libdbus-1-dev
-libspeechd-dev libclang-dev`). **Not yet built or tested on Linux.**
+Plain cargo: `cargo build --release` gives `target/release/fastedit`, and
+`cargo test --workspace` works too. wxWidgets and Prism are built from source
+the first time, so that build takes a few minutes. You need Rust, CMake and a
+C++ compiler, plus these development packages. On Fedora:
+
+```sh
+sudo dnf install gcc-c++ cmake clang-libs gtk3-devel pipewire-devel \
+  alsa-lib-devel dbus-devel speech-dispatcher-devel libXtst-devel \
+  libxkbcommon-devel libSM-devel libICE-devel libjpeg-turbo-devel \
+  expat-devel libtiff-devel mesa-libGL-devel mesa-libEGL-devel wayland-devel
+```
+
+On Debian/Ubuntu: `build-essential cmake libclang-dev libgtk-3-dev
+libpipewire-0.3-dev libasound2-dev libdbus-1-dev libspeechd-dev libxtst-dev
+libxkbcommon-dev libsm-dev libice-dev libjpeg-dev libexpat1-dev libtiff-dev
+libgl-dev libegl-dev libwayland-dev`.
+
+Speech goes to Orca automatically (Speech Dispatcher can be picked in
+Settings). Prism has no render-to-audio voices on Linux, so Tools > Text to
+Speech has nothing to offer there yet. Builds and passes the tests on
+Fedora; not yet tried with Orca.
 
 ## Architecture
 

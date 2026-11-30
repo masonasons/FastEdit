@@ -5,7 +5,8 @@ Keyboard-driven, every action announced through the user's screen reader,
 native accessible dialogs. Cross-platform with no second-class OS: Windows
 (WASAPI shared), macOS (CoreAudio), Linux (PipeWire). Windows is built and
 tested; macOS builds and launches as an app bundle (VoiceOver use not yet
-checked); Linux is not built yet.
+checked); Linux (Fedora) builds and passes the tests (Orca use not yet
+checked).
 
 ## Workspace layout
 
@@ -46,6 +47,19 @@ checked); Linux is not built yet.
 - Don't put Windows-only settings in `.cargo/config.toml` `[env]` (it can't be
   scoped per target): the VS CMake generator lives in `build.cmd` for that
   reason.
+
+## Building (Linux)
+
+- Plain `cargo build` / `cargo build --release` / `cargo test --workspace`.
+  System packages are listed in README.md (Fedora and Debian names). A
+  missing `-devel` package shows up only at the final link as
+  `cannot find -lSM` etc. (wxWidgets links SM, ICE, jpeg, expat, tiff).
+- libstdc++ doesn't pull in headers transitively the way MSVC/libc++ do:
+  `stretch_shim.cpp` includes `<cstring>` for the vendored Signalsmith code.
+- Prism picks Orca (Speech Dispatcher also available). It has no
+  `speak_to_memory` backend on Linux, so Text to Speech lists no voices.
+- The release link prints a `-Wstringop-overflow` warning from Prism's
+  bundled fmt under LTO: a GCC false positive, ignore it.
 
 ## Rules learned the hard way
 
@@ -196,7 +210,8 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, Help.
 
 ## Roadmap / not done
 
-Linux build; checking the macOS app with VoiceOver; GPU waveform view for sighted collaborators;
+Checking the Linux app with Orca and the macOS app with VoiceOver; Linux
+Text to Speech voices; GPU waveform view for sighted collaborators;
 applying effects off the UI thread; system clipboard; FastPlay convolution
 and 3D audio (HRTF) ports; noise reduction; recording; multiple
 files; Opus saving; effect preset saving.

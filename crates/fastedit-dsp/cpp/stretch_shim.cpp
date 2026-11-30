@@ -3,6 +3,10 @@
 // library). Used by src/timepitch.rs. Every entry point catches exceptions
 // (allocation failure), since none may unwind into Rust.
 
+// The vendored linear library calls std::memcpy without including <cstring>;
+// MSVC and libc++ pull it in transitively, libstdc++ (Linux) does not.
+#include <cstring>
+
 #include "signalsmith-stretch.h"
 
 #include <new>
