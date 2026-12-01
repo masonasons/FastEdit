@@ -97,3 +97,19 @@ Pan, Stereo Width, Channel Mixer, Swap, Mix to Mono · Invert, Reverse.
 - Effect presets; configurable play-button modes and scan speed; options dialog
 - System clipboard, multiple documents, recording, FLAC/MP3/Opus export
 - Checking that the per-OS backends actually work on macOS and Linux
+
+## License
+
+FastEdit is released under the [MIT License](LICENSE).
+
+It builds on third-party code under its own licences:
+
+- **LAME** (MP3 encoding, via `mp3lame-encoder`): LGPL. It's linked into the
+  release builds; the complete FastEdit source is here, so you can rebuild
+  with your own LAME.
+- **Signalsmith Stretch** (vendored in `crates/fastedit-dsp/vendor/`): MIT.
+- **Sonic** (ported to Rust in `crates/fastedit-dsp/src/timepitch.rs`):
+  Apache-2.0.
+- **wxWidgets** (via wxDragon): wxWindows Library Licence. **Prism** (via
+  prismer), **cpal**, **Symphonia**, **flacenc**, **vorbis_rs** (libvorbis,
+  libogg: BSD) and the other Rust crates: see each crate's licence.
