@@ -29,6 +29,9 @@ jobs:
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@v4
+      # Prism asks CMake for C23; the runner images' CMake is too old to know
+      # MSVC's flag for it, so use a current release everywhere.
+      - uses: lukka/get-cmake@latest
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -57,9 +60,12 @@ jobs:
 
   macos:
     name: macOS
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      # Prism asks CMake for C23; the runner images' CMake is too old to know
+      # MSVC's flag for it, so use a current release everywhere.
+      - uses: lukka/get-cmake@latest
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -90,6 +96,7 @@ jobs:
             libpipewire-0.3-dev libasound2-dev libdbus-1-dev libspeechd-dev libxtst-dev \
             libxkbcommon-dev libsm-dev libice-dev libjpeg-dev libexpat1-dev libtiff-dev \
             libgl-dev libegl-dev libwayland-dev
+      - uses: lukka/get-cmake@latest
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
