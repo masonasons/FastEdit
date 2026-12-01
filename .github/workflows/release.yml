@@ -1,0 +1,139 @@
+# Build FastEdit for Windows, macOS and Linux on every push to main, run the
+# tests, and publish the results as the "latest" pre-release (replaced each
+# time). Can also be run by hand from the Actions tab.
+name: Latest build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer push supersedes an older build that's still running.
+concurrency:
+  group: latest-build
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-2022
+    env:
+      # Visual Studio 2022 (with ATL, which Prism needs) is on the image;
+      # build.cmd's local Build Tools path doesn't exist here, so point CMake
+      # at VS 2022 directly. cc-rs finds MSVC by itself.
+      CMAKE_GENERATOR: Visual Studio 17 2022
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release
+      - name: Test
+        run: cargo test --workspace --release
+      - name: Build
+        run: cargo build -p fastedit --release
+      - name: Check the exe needs no Visual C++ runtime
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $deps = & $dumpbin.FullName /dependents target\release\fastedit.exe | Select-String '\.dll'
+          $deps
+          if ($deps -match 'MSVCP|VCRUNTIME|ucrtbase') { throw 'fastedit.exe depends on the Visual C++ runtime' }
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target\release\fastedit.exe dist\FastEdit-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  macos:
+    name: macOS
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-release
+      - name: Test
+        run: cargo test --workspace --release
+      - name: Build app bundle
+        run: ./build-mac.sh
+      - name: Package
+        run: |
+          mkdir dist
+          ditto -c -k --keepParent target/release/FastEdit.app dist/FastEdit-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake libclang-dev libgtk-3-dev \
+            libpipewire-0.3-dev libasound2-dev libdbus-1-dev libspeechd-dev libxtst-dev \
+            libxkbcommon-dev libsm-dev libice-dev libjpeg-dev libexpat1-dev libtiff-dev \
+            libgl-dev libegl-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-release
+      - name: Test
+        run: cargo test --workspace --release
+      - name: Build
+        run: cargo build -p fastedit --release
+      - name: Package
+        run: |
+          mkdir dist
+          tar -czf dist/FastEdit-linux-x64.tar.gz -C target/release fastedit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  release:
+    name: Publish latest
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Replace the "latest" pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l dist
+          gh release delete latest --yes --cleanup-tag || true
+          {
+            echo "Automatic build of ${GITHUB_SHA::7} on main."
+            echo
+            echo "- Windows: FastEdit-windows-x64.exe (the whole app; no installer needed)"
+            echo "- macOS (Apple silicon): FastEdit-macos-arm64.zip (ad-hoc signed; right-click > Open the first time)"
+            echo "- Linux: FastEdit-linux-x64.tar.gz (needs GTK 3, PipeWire and Speech Dispatcher)"
+          } > notes.md
+          gh release create latest dist/* \
+            --prerelease \
+            --title "Latest build (${GITHUB_SHA::7})" \
+            --notes-file notes.md \
+            --target "$GITHUB_SHA"
