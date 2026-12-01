@@ -16,8 +16,9 @@ mod render;
 mod timepitch;
 
 pub use effects::registry;
-pub use generators::{generate, generators};
-pub use render::{Rendered, apply, prepare_ctx};
+pub use fastedit_core::{Cancelled, Progress};
+pub use generators::{generate, generate_with, generators};
+pub use render::{Rendered, apply, apply_with, prepare_ctx};
 
 /// What kind of control a parameter gets in its dialog.
 #[derive(Debug, Clone, Copy)]
@@ -243,6 +244,24 @@ pub trait Effect: Sync {
     /// the same length) to change the selection's length (Time, Pitch in
     /// Rate mode). `rate` is the sample rate.
     fn offline(&self, _input: &mut [Vec<f32>], _params: &[f32], _rate: f32) {}
+    /// [`offline`](Self::offline), reporting progress and checking for
+    /// pause and cancel as it goes (at least every few tens of ms). It owns
+    /// the progress's total, done count and stage while it runs. On
+    /// `Err(Cancelled)` the contents of `input` are unspecified. The default
+    /// checks once and runs `offline` (the total stays unknown); slow
+    /// effects override this and have `offline` call it with
+    /// [`Progress::none`].
+    fn offline_progress(
+        &self,
+        input: &mut [Vec<f32>],
+        params: &[f32],
+        rate: f32,
+        progress: &Progress,
+    ) -> Result<(), Cancelled> {
+        progress.check()?;
+        self.offline(input, params, rate);
+        Ok(())
+    }
 
     fn defaults(&self) -> Vec<f32> {
         self.params().iter().map(|p| p.default).collect()
@@ -259,4 +278,96 @@ pub fn db_to_gain(db: f32) -> f32 {
 
 pub fn gain_to_db(g: f32) -> f32 {
     20.0 * g.max(1e-12).log10()
+}
+
+/// Helpers for testing operations that take a [`Progress`] (the same as
+/// fastedit-core's, whose test helpers aren't visible here).
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use fastedit_core::Progress;
+
+    /// Run `work` while another thread samples `p` every 100 µs, panicking
+    /// if the work done is ever past a known total. Returns `work`'s result
+    /// and how many samples were strictly between 0 and 1.
+    pub(crate) fn watched<T: Send>(p: &Progress, work: impl FnOnce() -> T + Send) -> (T, usize) {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let sampler = s.spawn(|| {
+                let mut between = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    // Totals may change between phases: only a done count
+                    // past the total read both before and after is wrong.
+                    let (t1, d, t2) = (p.total(), p.done(), p.total());
+                    if let (Some(t1), Some(t2)) = (t1, t2) {
+                        assert!(d <= t1 || d <= t2, "done {d} past total {t1}/{t2} ({})", p.stage());
+                    }
+                    if p.fraction().is_some_and(|f| f > 0.0 && f < 1.0) {
+                        between += 1;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                between
+            });
+            let r = work();
+            stop.store(true, Ordering::Relaxed);
+            (r, sampler.join().unwrap())
+        })
+    }
+
+    /// Spin until `cond` holds; panics after 60 s.
+    pub(crate) fn wait_for(what: &str, cond: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !cond() {
+            assert!(t.elapsed() < Duration::from_secs(60), "timed out waiting for {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The progress is complete: a known total, all of it done.
+    pub(crate) fn assert_complete(p: &Progress, what: &str) {
+        let total = p.total().unwrap_or_else(|| panic!("{what}: total unknown at the end"));
+        assert_eq!(p.done(), total, "{what}");
+        assert_eq!(p.fraction(), Some(1.0), "{what}");
+    }
+
+    /// Run `work(progress)` on a thread, wait until `ready`, cancel, and
+    /// return the result and how long it took to stop. If the work got to
+    /// the end in the moment between `ready` and the cancel (a busy test
+    /// machine can deschedule this thread for a while), it's tried again,
+    /// up to five times.
+    pub(crate) fn cancel_when<T: Send + 'static>(
+        ready: impl Fn(&Progress) -> bool,
+        work: impl Fn(&Progress) -> T + Send + Sync + 'static,
+    ) -> (T, Duration) {
+        let work = std::sync::Arc::new(work);
+        for _ in 0..5 {
+            let p = Progress::new();
+            let (q, w) = (p.clone(), work.clone());
+            let worker = std::thread::spawn(move || w(&q));
+            wait_for("the work to get going", || ready(&p) || worker.is_finished());
+            assert!(!worker.is_finished(), "finished before it could be cancelled (at {:?})", p.fraction());
+            let t = Instant::now();
+            p.cancel();
+            let r = worker.join().unwrap();
+            let took = t.elapsed();
+            if p.fraction() != Some(1.0) {
+                return (r, took);
+            }
+        }
+        panic!("the work always finished before the cancel arrived");
+    }
+
+    /// Planar copy of every sample.
+    pub(crate) fn samples(a: &fastedit_core::Audio) -> Vec<Vec<f32>> {
+        let mut v = vec![Vec::with_capacity(a.len()); a.channels()];
+        a.for_each_chunk(0..a.len(), |_, c| {
+            for (d, s) in v.iter_mut().zip(c) {
+                d.extend_from_slice(s);
+            }
+        });
+        v
+    }
 }

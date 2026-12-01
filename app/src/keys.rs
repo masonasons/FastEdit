@@ -8,7 +8,7 @@ use wxdragon::event::KeyboardEvent;
 
 use crate::keymap::{Action, Combo, KeyAction};
 use crate::settings::PlayMode;
-use crate::state::{self, with};
+use crate::state::{self, MarkerTarget, PasteWhere, with};
 use crate::{dialogs, effect_dialog, ids};
 
 /// Returns true if the key was handled.
@@ -77,6 +77,29 @@ fn run_key_action(a: KeyAction, code: i32) {
         KeyAction::SpeedUp => s.change_speed(true),
         KeyAction::SpeedDown => s.change_speed(false),
         KeyAction::PlayPreroll => s.play(PlayMode::PrerollToCursor),
+        KeyAction::PlayToggle(n) => {
+            if s.is_playing() {
+                s.stop()
+            } else {
+                s.play_key(n as usize)
+            }
+        }
+        KeyAction::PlayUpToStart => s.play_up_to_marker(false),
+        KeyAction::PlayUpToFinish => s.play_up_to_marker(true),
+        KeyAction::PlayFromFinish => s.play(PlayMode::FromFinishMarker),
+        KeyAction::NudgeStartBy(n) => s.nudge_start(n as isize),
+        KeyAction::NudgeEndBy(n) => s.nudge_end(n as isize),
+        KeyAction::StartToBeginning => s.marker_to(false, MarkerTarget::Beginning),
+        KeyAction::StartToFinish => s.marker_to(false, MarkerTarget::OtherMarker),
+        KeyAction::FinishToStart => s.marker_to(true, MarkerTarget::OtherMarker),
+        KeyAction::FinishToEnd => s.marker_to(true, MarkerTarget::End),
+        KeyAction::StoreSelection => s.store_selection(),
+        KeyAction::RecallSelection => s.recall_selection(),
+        KeyAction::PasteAtBeginning => s.paste_where(PasteWhere::Beginning),
+        KeyAction::PasteAtEnd => s.paste_where(PasteWhere::End),
+        KeyAction::PasteAtFinish => s.paste_where(PasteWhere::Finish),
+        KeyAction::Overwrite => s.overwrite(),
+        KeyAction::ReplaceSelection => s.replace_selection(),
     });
 }
 

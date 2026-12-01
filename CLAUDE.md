@@ -142,6 +142,23 @@ checked).
   New effects must also be added to `app/src/effects_menu.rs`; its tests fail
   if an effect is missing or a menu mnemonic repeats.
 
+## Long jobs: progress, pause, cancel
+
+- `fastedit_core::Progress` (shared handle): workers call `set_stage`,
+  `set_total`, `add_done` and `check()` (returns `Err(Cancelled)` once
+  cancelled; sleeps while paused). `Progress::none()` for callers that don't
+  care.
+- `io::load_with`, `io::save_with` (a cancelled save deletes its temp file
+  and never touches the destination), `fastedit_dsp::apply_with`,
+  `generate_with`, and `Effect::offline_progress` (Time, Pitch, Reverse, Trim
+  Silence report real progress).
+- App: `progress::run(title, |p| ...)` runs the job on a worker thread; if it
+  takes over 250 ms a dialog appears (status line with stage and percent,
+  progress bar, Pause/Resume, Cancel; Escape/close cancels). Workers must not
+  touch `App` state (it's UI-thread only); hand them owned clones (`Audio`
+  is cheap to clone). Text to Speech isn't wrapped: Prism synthesis needs
+  the UI thread's speech context and can't be cancelled mid-call.
+
 ## Tools menu (generators)
 
 - Generators (`fastedit-dsp/src/generators.rs`: Tone, FM Synthesis) are
@@ -212,6 +229,6 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, Help.
 
 Checking the Linux app with Orca and the macOS app with VoiceOver; Linux
 Text to Speech voices; GPU waveform view for sighted collaborators;
-applying effects off the UI thread; system clipboard; FastPlay convolution
+system clipboard; FastPlay convolution
 and 3D audio (HRTF) ports; noise reduction; recording; multiple
 files; Opus saving; effect preset saving.

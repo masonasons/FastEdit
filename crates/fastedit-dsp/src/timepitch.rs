@@ -30,7 +30,7 @@
 use std::sync::OnceLock;
 
 use crate::effects::NoOp;
-use crate::{Category, Ctx, Effect, ParamSpec, Processor, Render};
+use crate::{Cancelled, Category, Ctx, Effect, ParamSpec, Processor, Progress, Render};
 
 const MODE_RATE: usize = 0;
 const MODE_WINDOWED: usize = 1;
@@ -227,27 +227,60 @@ impl Effect for Time {
         Box::new(NoOp)
     }
     fn offline(&self, input: &mut [Vec<f32>], params: &[f32], rate: f32) {
+        // Never cancelled.
+        let _ = self.offline_progress(input, params, rate, &Progress::none());
+    }
+    /// Progress counts output frames ("Resampling": per channel; "Stretching").
+    /// `input` is untouched if cancelled.
+    fn offline_progress(
+        &self,
+        input: &mut [Vec<f32>],
+        params: &[f32],
+        rate: f32,
+        progress: &Progress,
+    ) -> Result<(), Cancelled> {
+        progress.check()?;
         let n = input.first().map_or(0, Vec::len);
         if n == 0 {
-            return;
+            return Ok(());
         }
         let p = clamped(&TIME_PARAMS, params);
         let speed = time_factor(&p);
         if speed == 1.0 {
-            return;
+            return Ok(());
         }
         let speed = limit_speed(n, input.len(), speed, MAX_OUT_SAMPLES);
         let rate = sane_rate(rate);
         let len = stretched_len(n, speed);
         let win = WinOptions::from(&p);
+        progress.set_done(0);
         let out = match choice(&p, 0) {
-            MODE_RATE => resample_all(input, speed, len, choice(&p, P_RATE_QUALITY)),
-            MODE_WINDOWED => sonic::stretch(input, speed, rate, len, win),
-            // Only if the stretcher couldn't be allocated.
-            _ => signalsmith::stretch(input, speed, 1.0, rate, len, SsOptions::from(&p))
-                .unwrap_or_else(|| sonic::stretch(input, speed, rate, len, win)),
+            MODE_RATE => {
+                progress.set_stage("Resampling");
+                progress.set_total((len * input.len()) as u64);
+                resample_all(input, speed, len, choice(&p, P_RATE_QUALITY), progress)?
+            }
+            MODE_WINDOWED => {
+                progress.set_stage("Stretching");
+                progress.set_total(len as u64);
+                sonic::stretch(input, speed, rate, len, win, progress)?
+            }
+            _ => {
+                progress.set_stage("Stretching");
+                progress.set_total(len as u64);
+                match signalsmith::stretch(input, speed, 1.0, rate, len, SsOptions::from(&p), progress) {
+                    Ok(out) => out,
+                    Err(signalsmith::Fail::Cancelled) => return Err(Cancelled),
+                    // Only if the stretcher couldn't be allocated.
+                    Err(signalsmith::Fail::Engine) => {
+                        progress.set_done(0);
+                        sonic::stretch(input, speed, rate, len, win, progress)?
+                    }
+                }
+            }
         };
         replace(input, out);
+        Ok(())
     }
 }
 
@@ -318,47 +351,91 @@ impl Effect for Pitch {
         Box::new(NoOp)
     }
     fn offline(&self, input: &mut [Vec<f32>], params: &[f32], rate: f32) {
+        // Never cancelled.
+        let _ = self.offline_progress(input, params, rate, &Progress::none());
+    }
+    /// Progress counts output frames of each phase ("Resampling": per
+    /// channel; "Stretching"); Windowed has both phases in one total.
+    /// `input` is untouched if cancelled.
+    fn offline_progress(
+        &self,
+        input: &mut [Vec<f32>],
+        params: &[f32],
+        rate: f32,
+        progress: &Progress,
+    ) -> Result<(), Cancelled> {
+        progress.check()?;
         let n = input.first().map_or(0, Vec::len);
         if n == 0 {
-            return;
+            return Ok(());
         }
         let p = clamped(&PITCH_PARAMS, params);
         let factor = pitch_factor(&p);
         // Signalsmith can move the formants without transposing.
         let formants_only = choice(&p, 0) == MODE_SIGNALSMITH && p[P_SS_FORMANT_SHIFT] != 0.0;
         if factor == 1.0 && !formants_only {
-            return;
+            return Ok(());
         }
         let rate = sane_rate(rate);
         let quality = choice(&p, P_RATE_QUALITY);
         let win = WinOptions::from(&p);
+        progress.set_done(0);
         let out = match choice(&p, 0) {
             MODE_RATE => {
                 let speed = limit_speed(n, input.len(), factor, MAX_OUT_SAMPLES);
-                resample_all(input, speed, stretched_len(n, speed), quality)
+                let len = stretched_len(n, speed);
+                progress.set_stage("Resampling");
+                progress.set_total((len * input.len()) as u64);
+                resample_all(input, speed, len, quality, progress)?
             }
-            MODE_WINDOWED => windowed_pitch(input, factor, rate, quality, win),
-            _ => signalsmith::stretch(input, 1.0, factor, rate, n, SsOptions::from(&p))
-                .unwrap_or_else(|| windowed_pitch(input, factor, rate, quality, win)),
+            MODE_WINDOWED => windowed_pitch(input, factor, rate, quality, win, progress)?,
+            _ => {
+                progress.set_stage("Stretching");
+                progress.set_total(n as u64);
+                match signalsmith::stretch(input, 1.0, factor, rate, n, SsOptions::from(&p), progress) {
+                    Ok(out) => out,
+                    Err(signalsmith::Fail::Cancelled) => return Err(Cancelled),
+                    // Only if the stretcher couldn't be allocated.
+                    Err(signalsmith::Fail::Engine) => windowed_pitch(input, factor, rate, quality, win, progress)?,
+                }
+            }
         };
         replace(input, out);
+        Ok(())
     }
 }
 
 /// Pitch by `factor` keeping the length: resample and Sonic-stretch back,
 /// in whichever order keeps the intermediate no longer than the input.
-fn windowed_pitch(input: &mut [Vec<f32>], factor: f64, rate: f32, quality: usize, win: WinOptions) -> Vec<Vec<f32>> {
+/// Sets the progress total to both phases' output frames (the resampler's
+/// per channel) and the stage to each phase in turn.
+fn windowed_pitch(
+    input: &mut [Vec<f32>],
+    factor: f64,
+    rate: f32,
+    quality: usize,
+    win: WinOptions,
+    progress: &Progress,
+) -> Result<Vec<Vec<f32>>, Cancelled> {
     let n = input[0].len();
+    let channels = input.len();
+    progress.set_done(0);
     if factor > 1.0 {
         // Up: resample (shorter, higher), then stretch back to n frames.
         let m = stretched_len(n, factor);
-        let mut tmp = resample_all(input, factor, m, quality);
-        sonic::stretch(&mut tmp, m as f64 / n as f64, rate, n, win)
+        progress.set_total((m * channels + n) as u64);
+        progress.set_stage("Resampling");
+        let mut tmp = resample_all(input, factor, m, quality, progress)?;
+        progress.set_stage("Stretching");
+        sonic::stretch(&mut tmp, m as f64 / n as f64, rate, n, win, progress)
     } else {
         // Down: stretch shorter keeping pitch, then resample out to n frames.
         let m = ((n as f64 * factor).round() as usize).max(1);
-        let tmp = sonic::stretch(input, n as f64 / m as f64, rate, m, win);
-        resample_all(&tmp, m as f64 / n as f64, n, quality)
+        progress.set_total((m + n * channels) as u64);
+        progress.set_stage("Stretching");
+        let tmp = sonic::stretch(input, n as f64 / m as f64, rate, m, win, progress)?;
+        progress.set_stage("Resampling");
+        resample_all(&tmp, m as f64 / n as f64, n, quality, progress)
     }
 }
 
@@ -436,7 +513,9 @@ fn kernel(quality: usize) -> &'static Kernel {
 
 /// `out_len` frames of `x` read every `step` input frames (2 = twice as
 /// fast, an octave up), band-limited to the lower of the two Nyquists.
-fn resample(x: &[f32], step: f64, out_len: usize, quality: usize) -> Vec<f32> {
+/// Adds the frames made to `progress`, checking it every
+/// [`RESAMPLE_BLOCK`] frames.
+fn resample(x: &[f32], step: f64, out_len: usize, quality: usize, progress: &Progress) -> Result<Vec<f32>, Cancelled> {
     let k = kernel(quality);
     let table = &k.table;
     let fc = k.cutoff / step.max(1.0);
@@ -446,38 +525,56 @@ fn resample(x: &[f32], step: f64, out_len: usize, quality: usize) -> Vec<f32> {
     let res = TABLE_RES as f32;
     let end = (k.zero_crossings * TABLE_RES) as f32;
     let fcf = fc as f32;
-    (0..out_len)
-        .map(|i| {
-            let t = i as f64 * step;
-            let j0 = ((t - half).ceil() as isize).max(0);
-            let j1 = ((t + half).floor() as isize).min(last);
-            if j0 > j1 {
-                return 0.0;
-            }
-            // Distance from the centre in zero crossings, rising by fc per tap.
-            let mut u = ((j0 as f64 - t) * fc) as f32;
-            let mut acc = 0.0f32;
-            for &s in &x[j0 as usize..=j1 as usize] {
-                let a = (u.abs() * res).min(end);
-                let k = a as usize;
-                let f = a - k as f32;
-                let h = table[k] + (table[k + 1] - table[k]) * f;
-                acc += s * h;
-                u += fcf;
-            }
-            acc * gain
-        })
-        .collect()
+    let frame = |i: usize| -> f32 {
+        let t = i as f64 * step;
+        let j0 = ((t - half).ceil() as isize).max(0);
+        let j1 = ((t + half).floor() as isize).min(last);
+        if j0 > j1 {
+            return 0.0;
+        }
+        // Distance from the centre in zero crossings, rising by fc per tap.
+        let mut u = ((j0 as f64 - t) * fc) as f32;
+        let mut acc = 0.0f32;
+        for &s in &x[j0 as usize..=j1 as usize] {
+            let a = (u.abs() * res).min(end);
+            let k = a as usize;
+            let f = a - k as f32;
+            let h = table[k] + (table[k + 1] - table[k]) * f;
+            acc += s * h;
+            u += fcf;
+        }
+        acc * gain
+    };
+    let mut out = Vec::with_capacity(out_len);
+    let mut at = 0;
+    while at < out_len {
+        progress.check()?;
+        let to = (at + RESAMPLE_BLOCK).min(out_len);
+        out.extend((at..to).map(&frame));
+        progress.add_done((to - at) as u64);
+        at = to;
+    }
+    Ok(out)
 }
 
+/// Output frames the resampler makes between progress checks.
+const RESAMPLE_BLOCK: usize = 1024;
+
 /// [`resample`] every channel, in parallel.
-fn resample_all(input: &[Vec<f32>], step: f64, out_len: usize, quality: usize) -> Vec<Vec<f32>> {
+fn resample_all(
+    input: &[Vec<f32>],
+    step: f64,
+    out_len: usize,
+    quality: usize,
+    progress: &Progress,
+) -> Result<Vec<Vec<f32>>, Cancelled> {
     if input.len() == 1 {
-        return vec![resample(&input[0], step, out_len, quality)];
+        return Ok(vec![resample(&input[0], step, out_len, quality, progress)?]);
     }
     std::thread::scope(|s| {
-        let jobs: Vec<_> = input.iter().map(|c| s.spawn(move || resample(c, step, out_len, quality))).collect();
-        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| vec![0.0; out_len])).collect()
+        let jobs: Vec<_> =
+            input.iter().map(|c| s.spawn(move || resample(c, step, out_len, quality, progress))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Ok(vec![0.0; out_len]))).collect()
     })
 }
 
@@ -489,7 +586,7 @@ fn resample_all(input: &[Vec<f32>], step: f64, out_len: usize, quality: usize) -
 /// for every speed (Sonic only does that between 0.5 and 2), so the length
 /// comes out exact.
 mod sonic {
-    use super::WinOptions;
+    use super::{Cancelled, Progress, WinOptions};
 
     /// Sonic's SONIC_AMDF_FREQ. Its SONIC_MIN_PITCH / SONIC_MAX_PITCH (65
     /// and 400 Hz) are the defaults of the pitch range settings.
@@ -635,10 +732,19 @@ mod sonic {
 
     /// Play `chans` at `speed` (2 = twice as fast) keeping the pitch;
     /// exactly `out_len` frames. Pads `chans` with silence while working
-    /// (as sonicFlushStream does, to push the end through) and trims it back.
-    pub fn stretch(chans: &mut [Vec<f32>], speed: f64, rate: f32, out_len: usize, opts: WinOptions) -> Vec<Vec<f32>> {
+    /// (as sonicFlushStream does, to push the end through) and trims it
+    /// back, cancelled or not. Adds the output frames made (up to `out_len`)
+    /// to `progress`, checking it every pitch period.
+    pub fn stretch(
+        chans: &mut [Vec<f32>],
+        speed: f64,
+        rate: f32,
+        out_len: usize,
+        opts: WinOptions,
+        progress: &Progress,
+    ) -> Result<Vec<Vec<f32>>, Cancelled> {
         let n = chans[0].len();
-        let mut det = Detector::new(rate, chans.len(), opts);
+        let det = Detector::new(rate, chans.len(), opts);
         let max_required = det.max_required;
         let mut out: Vec<Vec<f32>> = chans.iter().map(|_| Vec::with_capacity(out_len + 2 * max_required)).collect();
         if !(speed.is_finite() && speed > 0.0) || (speed - 1.0).abs() < 1e-9 {
@@ -646,22 +752,48 @@ mod sonic {
                 o.extend_from_slice(&c[..n.min(out_len)]);
                 o.resize(out_len, 0.0);
             }
-            return out;
+            progress.add_done(out_len as u64);
+            return Ok(out);
         }
         for c in chans.iter_mut() {
             c.resize(n + 2 * max_required, 0.0);
         }
-        let total = n + 2 * max_required;
+        let result = splice(chans, det, speed, out_len, &mut out, progress);
+        for c in chans.iter_mut() {
+            c.truncate(n);
+        }
+        result?;
+        for o in out.iter_mut() {
+            o.resize(out_len, 0.0);
+        }
+        Ok(out)
+    }
+
+    /// The main loop of [`stretch`], over `chans` already padded.
+    fn splice(
+        chans: &[Vec<f32>],
+        mut det: Detector,
+        speed: f64,
+        out_len: usize,
+        out: &mut [Vec<f32>],
+        progress: &Progress,
+    ) -> Result<(), Cancelled> {
+        let max_required = det.max_required;
+        let total = chans[0].len();
         let (mut pos, mut produced) = (0usize, 0usize);
+        let mut reported = 0usize;
         // Output frames made minus the frames the input so far should make:
         // Sonic's timeError, in frames.
         let mut err = 0.0f64;
         let keep = 1.0 - 1.0 / speed; // err change per frame copied unmodified
         while pos + max_required <= total && produced < out_len {
+            let now = produced.min(out_len);
+            progress.advance((now - reported) as u64)?;
+            reported = now;
             if (speed > 1.0 && speed < 2.0 && err < 0.0) || (speed < 1.0 && speed > 0.5 && err > 0.0) {
                 // PICOLA: play input unmodified until back on time.
                 let k = ((-err / keep).ceil() as usize).clamp(1, total - pos);
-                copy(chans, pos, k, &mut out);
+                copy(chans, pos, k, out);
                 pos += k;
                 produced += k;
                 err += k as f64 * keep;
@@ -672,27 +804,23 @@ mod sonic {
             if speed > 1.0 {
                 // Drop a pitch period (or, at 2× and over, part of one).
                 let new = if speed >= 2.0 { ((p - err * speed) / (speed - 1.0)).round().clamp(1.0, p) as usize } else { period };
-                overlap_add(chans, new, pos, pos + period, &mut out);
+                overlap_add(chans, new, pos, pos + period, out);
                 pos += period + new;
                 produced += new;
                 err += new as f64 - (period + new) as f64 / speed;
             } else {
                 // Repeat a pitch period (or, at half speed and under, part).
                 let new = if speed <= 0.5 { ((p + err) * speed / (1.0 - speed)).round().clamp(1.0, p) as usize } else { period };
-                copy(chans, pos, period, &mut out);
-                overlap_add(chans, new, pos + period, pos, &mut out);
+                copy(chans, pos, period, out);
+                overlap_add(chans, new, pos + period, pos, out);
                 pos += new;
                 produced += period + new;
                 err += (period + new) as f64 - new as f64 / speed;
             }
         }
-        for c in chans.iter_mut() {
-            c.truncate(n);
-        }
-        for o in out.iter_mut() {
-            o.resize(out_len, 0.0);
-        }
-        out
+        // The rest (if the input ran out first) is padded with silence.
+        progress.add_done((out_len - reported) as u64);
+        Ok(())
     }
 }
 
@@ -736,8 +864,21 @@ mod signalsmith {
     /// FastPlay's kBlockFrames: input handed over at a time.
     const BLOCK: usize = 1024;
 
-    fn ok(r: c_int) -> Option<()> {
-        (r != 0).then_some(())
+    /// Why [`stretch`] gave up.
+    pub enum Fail {
+        /// The stretcher couldn't be made or set up (the caller falls back).
+        Engine,
+        Cancelled,
+    }
+
+    impl From<super::Cancelled> for Fail {
+        fn from(_: super::Cancelled) -> Self {
+            Fail::Cancelled
+        }
+    }
+
+    fn ok(r: c_int) -> Result<(), Fail> {
+        if r != 0 { Ok(()) } else { Err(Fail::Engine) }
     }
 
     /// Smallest block, and smallest interval, in frames for Custom (only
@@ -758,7 +899,9 @@ mod signalsmith {
     /// `input` played at `speed` (2 = twice as fast) and transposed by
     /// `transpose` (2 = an octave up): exactly `out_len` frames, the first
     /// lined up with the first input frame. One stretcher for all channels,
-    /// so stereo stays coherent. None if the stretcher couldn't be made.
+    /// so stereo stays coherent. Adds the output frames made to `progress`
+    /// and checks it every block. [`Fail::Engine`] if the stretcher
+    /// couldn't be made.
     pub fn stretch(
         input: &[Vec<f32>],
         speed: f64,
@@ -766,7 +909,8 @@ mod signalsmith {
         rate: f32,
         out_len: usize,
         opts: super::SsOptions,
-    ) -> Option<Vec<Vec<f32>>> {
+        progress: &super::Progress,
+    ) -> Result<Vec<Vec<f32>>, Fail> {
         let channels = input.len();
         let n = input[0].len();
         let (block, interval) = custom_frames(opts.block_ms, opts.interval_ms, rate);
@@ -775,7 +919,7 @@ mod signalsmith {
             fe_ss_create(channels as c_int, rate, opts.quality as c_int, block as c_int, interval as c_int)
         };
         if raw.is_null() {
-            return None;
+            return Err(Fail::Engine);
         }
         let s = Stretcher(raw);
         // Tonality limit in Hz (0, FastPlay's default, is none), as the
@@ -824,6 +968,7 @@ mod signalsmith {
         let mut out: Vec<Vec<f32>> = vec![vec![0.0; out_len]; channels];
         let (mut pos, mut produced, mut fraction) = (got, 0usize, 0.0f64);
         while pos < n {
+            progress.check()?;
             let k = BLOCK.min(n - pos);
             fraction += k as f64 / speed;
             let whole = fraction.floor();
@@ -836,7 +981,9 @@ mod signalsmith {
             ok(unsafe { fe_ss_process(s.0, in_ptrs.as_ptr(), k as c_int, out_ptrs.as_ptr(), o as c_int) })?;
             pos += k;
             produced += o;
+            progress.add_done(o as u64);
         }
+        progress.check()?;
 
         // What it still holds (its latency, FastPlay's EngineDrain).
         let rest = out_len - produced;
@@ -844,6 +991,7 @@ mod signalsmith {
             let out_ptrs: Vec<*mut f32> = out.iter_mut().map(|c| c[produced..].as_mut_ptr()).collect();
             // SAFETY: `rest` frames writable at each output pointer.
             ok(unsafe { fe_ss_flush(s.0, out_ptrs.as_ptr(), rest as c_int, speed_f) })?;
+            progress.add_done(rest as u64);
         }
         // The library is finite for finite input; make sure.
         for c in out.iter_mut() {
@@ -853,7 +1001,7 @@ mod signalsmith {
                 }
             }
         }
-        Some(out)
+        Ok(out)
     }
 }
 
@@ -861,8 +1009,11 @@ mod signalsmith {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::ParamKind;
+    use crate::test_util::{assert_complete, cancel_when, wait_for, watched};
 
     const RATE: f32 = 44100.0;
     const N: usize = 88200;
@@ -1682,6 +1833,101 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Every engine in both effects (Windowed Pitch both ways, as its two
+    /// phases come in either order), with settings that change something.
+    fn mode_cases() -> Vec<(&'static dyn Effect, Vec<f32>, &'static str)> {
+        vec![
+            (&Time, time(0.0, 0.0, 150.0, 0.0), "time rate"),
+            (&Time, time(1.0, 0.0, 150.0, 0.0), "time windowed faster"),
+            (&Time, time(1.0, 0.0, 60.0, 0.0), "time windowed slower"),
+            (&Time, time(2.0, 0.0, 150.0, 0.0), "time signalsmith"),
+            (&Pitch, pitch(0.0, 0.0, 7.0, 100.0), "pitch rate"),
+            (&Pitch, pitch(1.0, 0.0, 7.0, 100.0), "pitch windowed up"),
+            (&Pitch, pitch(1.0, 0.0, -7.0, 100.0), "pitch windowed down"),
+            (&Pitch, pitch(2.0, 0.0, 7.0, 100.0), "pitch signalsmith"),
+        ]
+    }
+
+    /// The engines count their output frames exactly (no rounding up at the
+    /// end), never past the total, and give the same result as `offline`.
+    #[test]
+    fn progress_counts_every_output_frame() {
+        for input in [stereo(), vec![sine(440.0, N)]] {
+            for (e, params, what) in mode_cases() {
+                let mut v = input.clone();
+                let p = Progress::new();
+                let (r, _) = watched(&p, || e.offline_progress(&mut v, &params, RATE, &p));
+                r.unwrap();
+                let what = format!("{what}, {} ch", input.len());
+                assert_complete(&p, &what);
+                assert!(matches!(p.stage().as_str(), "Resampling" | "Stretching"), "{what}: {}", p.stage());
+                assert!(v == run(e, &params, &input), "{what}: differs from offline()");
+            }
+        }
+    }
+
+    /// 30 s of stereo, cancelled from another thread early on and past half
+    /// way: every engine stops within a fraction of a second and leaves the
+    /// input as it was.
+    #[test]
+    fn cancel_is_prompt_in_every_mode() {
+        let n = RATE as usize * 30;
+        let long = std::sync::Arc::new(vec![sine(440.0, n), sine(660.0, n)]);
+        for (e, params, what) in mode_cases() {
+            for at in [0.1, 0.6] {
+                let (src, params) = (long.clone(), params.clone());
+                let (r, took) = cancel_when(
+                    move |p| p.fraction().is_some_and(|f| f > at),
+                    move |p| {
+                        let mut v = (*src).clone();
+                        let r = e.offline_progress(&mut v, &params, RATE, p);
+                        (r, v)
+                    },
+                );
+                let (r, v) = r;
+                assert_eq!(r, Err(Cancelled), "{what} at {at}");
+                assert!(took < Duration::from_millis(250), "{what} at {at}: took {took:?} to stop");
+                assert!(v == *long, "{what} at {at}: input changed");
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_before_starting_does_nothing() {
+        for (e, params, what) in mode_cases() {
+            let mut v = stereo();
+            let p = Progress::new();
+            p.cancel();
+            assert_eq!(e.offline_progress(&mut v, &params, RATE, &p), Err(Cancelled), "{what}");
+            assert_eq!(v, stereo(), "{what}");
+        }
+    }
+
+    /// Paused part way (both resampler threads, Sonic's loop, the stretcher's
+    /// blocks), nothing advances; resumed, the result is as if never paused.
+    #[test]
+    fn pause_holds_and_resume_finishes() {
+        let n = RATE as usize * 10;
+        let input = vec![sine(440.0, n), sine(660.0, n)];
+        for (e, params, what) in mode_cases() {
+            let p = Progress::new();
+            let (q, mut v, params2) = (p.clone(), input.clone(), params.clone());
+            let worker = std::thread::spawn(move || e.offline_progress(&mut v, &params2, RATE, &q).map(|()| v));
+            wait_for("some progress", || p.fraction().is_some_and(|f| f > 0.2) || worker.is_finished());
+            p.set_paused(true);
+            assert!(!worker.is_finished(), "{what}: finished before the pause");
+            std::thread::sleep(Duration::from_millis(100));
+            let held = p.done();
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(p.done(), held, "{what}: advanced while paused");
+            assert!(!worker.is_finished(), "{what}: finished while paused");
+            p.set_paused(false);
+            let out = worker.join().unwrap().unwrap();
+            assert_complete(&p, what);
+            assert!(out == run(e, &params, &input), "{what}: pausing changed the result");
         }
     }
 

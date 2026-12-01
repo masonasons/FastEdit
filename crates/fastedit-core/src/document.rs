@@ -301,6 +301,41 @@ impl Document {
         self.sel = Selection { start: at, end: at + clip.len() };
     }
 
+    /// Insert the clipboard at `at` (GoldWave's Paste at Beginning / End /
+    /// Finish); the pasted audio becomes the selection.
+    pub fn paste_at(&mut self, label: &str, at: usize, clip: &Audio) {
+        let clip = self.conform(clip);
+        let at = at.min(self.len());
+        self.checkpoint(label);
+        self.audio.insert(at, &clip);
+        self.sel = Selection { start: at, end: at + clip.len() };
+    }
+
+    /// Overwrite audio from `at` with the clipboard (same length as the
+    /// clipboard; the sound grows if it runs past the end).
+    pub fn overwrite(&mut self, at: usize, clip: &Audio) {
+        let clip = self.conform(clip);
+        let at = at.min(self.len());
+        let end = (at + clip.len()).min(self.len());
+        self.checkpoint("Overwrite");
+        self.audio.splice(at..end, &clip);
+        self.sel = Selection { start: at, end: at + clip.len() };
+    }
+
+    /// Replace the selection with the clipboard. False if there's no
+    /// selection.
+    pub fn replace_selection(&mut self, clip: &Audio) -> bool {
+        if self.sel.is_empty() {
+            return false;
+        }
+        let clip = self.conform(clip);
+        let start = self.sel.start;
+        self.checkpoint("Replace");
+        self.audio.splice(self.sel.range(), &clip);
+        self.sel = Selection { start, end: start + clip.len() };
+        true
+    }
+
     /// Mix into the existing audio starting at the cursor, at full volume.
     pub fn mix_paste(&mut self, clip: &Audio, gain: f32) {
         let at = self.cursor;
@@ -419,6 +454,33 @@ mod tests {
         // Undo restores the original.
         d.undo();
         assert_eq!(d.len(), 100);
+    }
+
+    #[test]
+    fn paste_at_overwrite_and_replace() {
+        let clip = ramp(1000, 10, 0.5);
+        let mut d = Document::new(ramp(1000, 100, 0.0), None);
+        d.paste_at("Paste at end", 1000, &clip);
+        assert_eq!(d.len(), 110);
+        assert_eq!(d.selection().range(), 100..110);
+        assert!((d.audio().sample(0, 105) - 0.5).abs() < 1e-6);
+
+        let mut d = Document::new(ramp(1000, 100, 0.0), None);
+        d.overwrite(95, &clip);
+        assert_eq!(d.len(), 105);
+        assert!((d.audio().sample(0, 94)).abs() < 1e-6);
+        assert!((d.audio().sample(0, 96) - 0.5).abs() < 1e-6);
+        d.overwrite(10, &clip);
+        assert_eq!(d.len(), 105);
+        assert_eq!(d.selection().range(), 10..20);
+
+        let mut d = Document::new(ramp(1000, 100, 0.0), None);
+        d.set_selection(20, 60);
+        assert!(d.replace_selection(&clip));
+        assert_eq!(d.len(), 70);
+        assert_eq!(d.selection().range(), 20..30);
+        d.set_selection(5, 5);
+        assert!(!d.replace_selection(&clip));
     }
 
     #[test]

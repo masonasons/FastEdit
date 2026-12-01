@@ -12,25 +12,26 @@ use std::path::Path;
 
 use crate::audio::Audio;
 use crate::io::{IoError, Tpdf};
+use crate::progress::Progress;
 
 fn enc(e: impl std::fmt::Display) -> IoError {
     IoError::Encode(e.to_string())
 }
 
 /// Reads an [`Audio`] front to back in fixed-size planar blocks.
-struct BlockReader<'a> {
+pub(crate) struct BlockReader<'a> {
     audio: &'a Audio,
     pos: usize,
     bufs: Vec<Vec<f32>>,
 }
 
 impl<'a> BlockReader<'a> {
-    fn new(audio: &'a Audio, block: usize) -> Self {
+    pub(crate) fn new(audio: &'a Audio, block: usize) -> Self {
         Self { audio, pos: 0, bufs: vec![vec![0.0; block]; audio.channels()] }
     }
 
     /// The next block (one slice per channel), or `None` at the end.
-    fn next_block(&mut self) -> Option<Vec<&[f32]>> {
+    pub(crate) fn next_block(&mut self) -> Option<Vec<&[f32]>> {
         if self.pos >= self.audio.len() {
             return None;
         }
@@ -49,7 +50,7 @@ const FLAC_BLOCK: usize = 4096;
 /// Write FLAC, 16-bit (TPDF dithered) or 24-bit (rounded). Frames are encoded
 /// in parallel batches and written as they're done; STREAMINFO (which needs
 /// the MD5 and frame sizes) is written as a placeholder and patched at the end.
-pub(crate) fn write_flac(path: &Path, audio: &Audio, bits: u8) -> Result<(), IoError> {
+pub(crate) fn write_flac(path: &Path, audio: &Audio, bits: u8, progress: &Progress) -> Result<(), IoError> {
     use flacenc::bitsink::MemSink;
     use flacenc::component::{BitRepr, Stream, StreamInfo};
     use flacenc::error::Verify;
@@ -96,9 +97,12 @@ pub(crate) fn write_flac(path: &Path, audio: &Audio, bits: u8) -> Result<(), IoE
     loop {
         // Fill a batch of frame buffers.
         let mut filled = 0;
+        let mut batch_frames = 0;
         while filled < batch {
+            progress.check()?;
             let Some(block) = reader.next_block() else { break };
             let n = block[0].len();
+            batch_frames += n;
             interleaved.clear();
             for i in 0..n {
                 for c in &block {
@@ -155,6 +159,7 @@ pub(crate) fn write_flac(path: &Path, audio: &Audio, bits: u8) -> Result<(), IoE
             file.write_all(&bytes)?;
         }
         frame_no += filled;
+        progress.advance(batch_frames as u64)?;
     }
 
     // Patch STREAMINFO now that the totals are known.
@@ -224,7 +229,7 @@ pub(crate) fn stereo_downmix(channels: usize) -> Vec<(f32, f32)> {
 /// Write a constant-bitrate MP3 with LAME (quality 2, like FastPlay). Rates
 /// LAME can't write are resampled by LAME itself as it encodes; more than two
 /// channels are folded down to stereo block by block.
-pub(crate) fn write_mp3(path: &Path, audio: &Audio, kbps: u16) -> Result<(), IoError> {
+pub(crate) fn write_mp3(path: &Path, audio: &Audio, kbps: u16, progress: &Progress) -> Result<(), IoError> {
     use mp3lame_encoder::{Bitrate, Builder, DualPcm, FlushGap, MonoPcm, Quality, VbrMode, max_required_buffer_size};
 
     let brate = match kbps {
@@ -289,6 +294,7 @@ pub(crate) fn write_mp3(path: &Path, audio: &Audio, kbps: u16) -> Result<(), IoE
             lame.encode_to_vec(DualPcm { left: block[0], right: block[1] }, &mut out).map_err(enc)?;
         }
         file.write_all(&out)?;
+        progress.advance(n as u64)?;
     }
     out.clear();
     out.reserve(max_required_buffer_size(BLOCK));
@@ -324,7 +330,7 @@ fn vorbis_channel_source(channels: usize, i: usize) -> usize {
 }
 
 /// Write Ogg Vorbis in quality-VBR mode (`quality` 0..=10, like `oggenc -q`).
-pub(crate) fn write_vorbis(path: &Path, audio: &Audio, quality: u8) -> Result<(), IoError> {
+pub(crate) fn write_vorbis(path: &Path, audio: &Audio, quality: u8, progress: &Progress) -> Result<(), IoError> {
     use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoderBuilder};
 
     if quality > 10 {
@@ -352,6 +358,7 @@ pub(crate) fn write_vorbis(path: &Path, audio: &Audio, quality: u8) -> Result<()
     while let Some(block) = reader.next_block() {
         let ordered: Vec<&[f32]> = (0..n_ch).map(|i| block[vorbis_channel_source(n_ch, i)]).collect();
         encoder.encode_audio_block(&ordered).map_err(enc)?;
+        progress.advance(block[0].len() as u64)?;
     }
     let file = encoder.finish().map_err(enc)?;
     let file = file.into_inner().map_err(|e| IoError::Io(e.into_error()))?;

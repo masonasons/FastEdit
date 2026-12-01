@@ -6,7 +6,7 @@ use std::f32::consts::{PI, TAU};
 
 use crate::biquad::{Cascade, Coefs, Shape, butterworth_q};
 use crate::fastplay::basic as fp;
-use crate::{Category, Ctx, Effect, ParamSpec, Processor, Render, db_to_gain};
+use crate::{Cancelled, Category, Ctx, Effect, ParamSpec, Processor, Progress, Render, db_to_gain};
 
 /// All effects, in menu order within each category.
 pub fn registry() -> &'static [&'static dyn Effect] {
@@ -1005,12 +1005,39 @@ impl Effect for Reverse {
     fn create(&self, _: &Ctx, _: &[f32]) -> Box<dyn Processor> {
         Box::new(NoOp)
     }
-    fn offline(&self, input: &mut [Vec<f32>], _: &[f32], _: f32) {
-        for c in input {
-            c.reverse();
+    fn offline(&self, input: &mut [Vec<f32>], params: &[f32], rate: f32) {
+        // Never cancelled.
+        let _ = self.offline_progress(input, params, rate, &Progress::none());
+    }
+    /// Swaps the two halves in blocks, reporting frames swapped.
+    fn offline_progress(&self, input: &mut [Vec<f32>], _: &[f32], _: f32, progress: &Progress) -> Result<(), Cancelled> {
+        progress.set_stage("Reversing");
+        progress.set_done(0);
+        progress.set_total(input.iter().map(|c| (c.len() / 2) as u64).sum());
+        for c in input.iter_mut() {
+            let half = c.len() / 2;
+            let (a, rest) = c.split_at_mut(half);
+            let skip = rest.len() - half;
+            let b = &mut rest[skip..];
+            // Frame i of `a` and frame half - 1 - i of `b` change places.
+            let mut s = 0;
+            while s < half {
+                progress.check()?;
+                let e = (s + OFFLINE_BLOCK).min(half);
+                let (x, y) = (&mut a[s..e], &mut b[half - e..half - s]);
+                x.swap_with_slice(y);
+                x.reverse();
+                y.reverse();
+                progress.add_done((e - s) as u64);
+                s = e;
+            }
         }
+        Ok(())
     }
 }
+
+/// Frames handled between progress checks by Reverse and Trim Silence.
+pub(crate) const OFFLINE_BLOCK: usize = 1 << 16;
 
 /// GoldWave's Trim Silence (Edit menu, Ctrl+Backspace): remove leading
 /// and/or trailing silence from the selection (or the whole sound),
@@ -1023,8 +1050,9 @@ static TRIM_PARAMS: [ParamSpec; 3] = [
     ParamSpec::number("keep", "Silence to keep", "s", 0.0, 5.0, 0.0, 0.1, 2).limits(0.0, 600.0),
 ];
 
-/// The frames of `input` to keep after trimming.
-fn trim_range(input: &[Vec<f32>], params: &[f32], rate: f32) -> std::ops::Range<usize> {
+/// The frames of `input` to keep after trimming. Scans in from each end,
+/// adding the frames scanned to `progress` (at most the length in all).
+fn trim_range(input: &[Vec<f32>], params: &[f32], rate: f32, progress: &Progress) -> Result<std::ops::Range<usize>, Cancelled> {
     let len = input.first().map_or(0, Vec::len);
     let mode = params[0].round().clamp(0.0, 2.0) as usize;
     let (leading, trailing) = (mode != 1, mode != 0);
@@ -1032,16 +1060,36 @@ fn trim_range(input: &[Vec<f32>], params: &[f32], rate: f32) -> std::ops::Range<
     let keep = (params[2].clamp(0.0, 600.0) * rate.max(1.0)) as usize;
     // A frame is sound if any channel is above the threshold.
     let loud = |i: usize| input.iter().any(|c| c[i].abs() > threshold);
-    let first = (0..len).find(|&i| loud(i));
+    let (mut first, mut at) = (None, 0);
+    while at < len {
+        progress.check()?;
+        let end = (at + OFFLINE_BLOCK).min(len);
+        first = (at..end).find(|&i| loud(i));
+        if first.is_some() {
+            break;
+        }
+        progress.add_done((end - at) as u64);
+        at = end;
+    }
     let Some(first) = first else {
         // Nothing above the threshold: that usually means the threshold is
         // set too high, so leave the audio alone rather than delete it all.
-        return 0..len;
+        return Ok(0..len);
     };
-    let last = (first..len).rev().find(|&i| loud(i)).unwrap_or(first);
+    let (mut last, mut at) = (first, len);
+    while at > first {
+        progress.check()?;
+        let start = at.saturating_sub(OFFLINE_BLOCK).max(first);
+        if let Some(i) = (start..at).rev().find(|&i| loud(i)) {
+            last = i;
+            break;
+        }
+        progress.add_done((at - start) as u64);
+        at = start;
+    }
     let start = if leading { first.saturating_sub(keep) } else { 0 };
     let end = if trailing { (last + 1 + keep).min(len) } else { len };
-    start..end
+    Ok(start..end)
 }
 
 impl Effect for TrimSilence {
@@ -1056,11 +1104,21 @@ impl Effect for TrimSilence {
         Box::new(NoOp)
     }
     fn offline(&self, input: &mut [Vec<f32>], params: &[f32], rate: f32) {
-        let keep = trim_range(input, params, rate);
+        // Never cancelled.
+        let _ = self.offline_progress(input, params, rate, &Progress::none());
+    }
+    /// Progress counts frames scanned for sound, out of the length.
+    fn offline_progress(&self, input: &mut [Vec<f32>], params: &[f32], rate: f32, progress: &Progress) -> Result<(), Cancelled> {
+        progress.set_stage("Finding silence");
+        progress.set_done(0);
+        progress.set_total(input.first().map_or(0, Vec::len) as u64);
+        let keep = trim_range(input, params, rate, progress)?;
         for c in input.iter_mut() {
             c.truncate(keep.end);
             c.drain(..keep.start);
         }
+        progress.finish();
+        Ok(())
     }
 }
 

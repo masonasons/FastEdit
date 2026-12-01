@@ -18,6 +18,7 @@ mod keymap;
 mod keymap_dialog;
 mod keys;
 mod number;
+mod progress;
 mod settings;
 mod state;
 mod tts;

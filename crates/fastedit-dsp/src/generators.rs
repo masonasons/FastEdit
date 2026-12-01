@@ -6,7 +6,7 @@
 
 use std::f64::consts::TAU;
 
-use fastedit_core::{Audio, AudioBuilder};
+use fastedit_core::{Audio, AudioBuilder, Cancelled, Progress};
 
 use crate::{Category, Ctx, Effect, ParamSpec, Preset, Processor, db_to_gain};
 
@@ -17,6 +17,25 @@ pub fn generators() -> &'static [&'static dyn Effect] {
 
 /// Render `frames` of a generator at `rate` with `channels` channels.
 pub fn generate(g: &dyn Effect, params: &[f32], rate: u32, channels: usize, frames: usize) -> Audio {
+    match generate_with(g, params, rate, channels, frames, &Progress::none()) {
+        Ok(a) => a,
+        Err(Cancelled) => unreachable!("Progress::none never cancels"),
+    }
+}
+
+/// [`generate`], reporting frames generated (stage "Generating", total
+/// `frames`) and checking for pause and cancel every block.
+pub fn generate_with(
+    g: &dyn Effect,
+    params: &[f32],
+    rate: u32,
+    channels: usize,
+    frames: usize,
+    progress: &Progress,
+) -> Result<Audio, Cancelled> {
+    progress.set_stage("Generating");
+    progress.set_done(0);
+    progress.set_total(frames as u64);
     let channels = channels.max(1);
     let ctx = Ctx { rate: rate as f32, channels, range_len: frames as u64, peak: vec![0.0; channels] };
     let mut proc = g.create(&ctx, params);
@@ -26,6 +45,7 @@ pub fn generate(g: &dyn Effect, params: &[f32], rate: u32, channels: usize, fram
     let mut out = AudioBuilder::new(rate, channels);
     let mut done = 0;
     while done < frames {
+        progress.check()?;
         let n = BLOCK.min(frames - done);
         let mut bufs: Vec<&mut [f32]> = scratch.iter_mut().map(|v| {
             v[..n].fill(0.0);
@@ -35,8 +55,11 @@ pub fn generate(g: &dyn Effect, params: &[f32], rate: u32, channels: usize, fram
         let refs: Vec<&[f32]> = bufs.iter().map(|b| &**b).collect();
         out.push(&refs);
         done += n;
+        progress.set_done(done as u64);
     }
-    out.finish()
+    let audio = out.finish();
+    progress.finish();
+    Ok(audio)
 }
 
 /// Linear ramp towards a target over ~20 ms so live preview changes don't

@@ -33,9 +33,27 @@ pub struct App {
     play_speed: f64,
     /// The selection before Toggle Selection cleared it, to bring it back.
     prev_sel: Option<(usize, usize)>,
+    /// GoldWave's Store / Recall Selection (Shift+M / Shift+R).
+    stored_sel: Option<(usize, usize)>,
     /// Format of the last save this session (starts from the setting).
     pub save_format: SaveFormat,
     _timer: Option<Timer<Frame>>,
+}
+
+/// Where a marker moves to (GoldWave's marker commands).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerTarget {
+    Beginning,
+    End,
+    OtherMarker,
+}
+
+/// Where Paste at ... inserts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteWhere {
+    Beginning,
+    End,
+    Finish,
 }
 
 struct Scan {
@@ -95,6 +113,7 @@ pub fn build_ui(frame: Frame) {
         play_sel: None,
         play_speed: 1.0,
         prev_sel: None,
+        stored_sel: None,
         keymap: crate::keymap::Keymap::load(settings.space_stops),
         save_format: settings.save_format,
         settings,
@@ -779,6 +798,139 @@ impl App {
         }
     }
 
+    /// GoldWave Shift+[ / Shift+]: play the pre-roll length up to a marker.
+    pub fn play_up_to_marker(&mut self, finish: bool) {
+        if !self.need_doc() {
+            return;
+        }
+        let d = self.doc.as_ref().unwrap();
+        let sel = d.selection();
+        let to = if finish { sel.end } else { sel.start };
+        let roll = (self.settings.roll_secs * d.rate() as f64) as usize;
+        let from = to.saturating_sub(roll);
+        if from == to {
+            self.say("Nothing to play");
+            return;
+        }
+        self.play_sel = None;
+        let speed = self.play_speed;
+        if let Some(en) = self.engine.as_mut() {
+            en.set_processor(None);
+            en.play(from, from..to, false);
+            if speed != 1.0 {
+                en.set_speed(speed);
+            }
+        }
+    }
+
+    /// GoldWave Shift+Home / Shift+End / Ctrl+Shift+Home / Ctrl+Shift+End:
+    /// move the start (`finish` false) or finish marker to the beginning,
+    /// the end, or the other marker.
+    pub fn marker_to(&mut self, finish: bool, target: MarkerTarget) {
+        if !self.need_doc() {
+            return;
+        }
+        let d = self.doc.as_mut().unwrap();
+        let sel = d.selection();
+        let at = match target {
+            MarkerTarget::Beginning => 0,
+            MarkerTarget::End => d.len(),
+            MarkerTarget::OtherMarker => {
+                if finish {
+                    sel.start
+                } else {
+                    sel.end
+                }
+            }
+        };
+        if finish {
+            d.set_selection(sel.start, at);
+        } else {
+            d.set_selection(at, sel.end);
+        }
+        let msg = format!("{} {}", if finish { "Finish" } else { "Start" }, self.fmt(at));
+        self.update_status();
+        self.say(&msg);
+    }
+
+    pub fn store_selection(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        let sel = self.doc.as_ref().unwrap().selection();
+        self.stored_sel = Some((sel.start, sel.end));
+        self.say("Selection stored");
+    }
+
+    pub fn recall_selection(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        let Some((a, b)) = self.stored_sel else {
+            self.say("No stored selection");
+            return;
+        };
+        self.doc.as_mut().unwrap().set_selection(a, b);
+        self.say_selection();
+    }
+
+    /// GoldWave Ctrl+B / Ctrl+E / Ctrl+F: paste at the beginning, the end or
+    /// the finish marker.
+    pub fn paste_where(&mut self, place: PasteWhere) {
+        if !self.need_doc() {
+            return;
+        }
+        let Some(clip) = self.clipboard.clone() else {
+            self.say("Clipboard is empty");
+            return;
+        };
+        self.stop_for_edit();
+        let d = self.doc.as_mut().unwrap();
+        let (at, label) = match place {
+            PasteWhere::Beginning => (0, "Paste at beginning"),
+            PasteWhere::End => (d.len(), "Paste at end"),
+            PasteWhere::Finish => (d.selection().end, "Paste at finish"),
+        };
+        d.paste_at(label, at, &clip);
+        let len = self.fmt(clip.len());
+        self.edited(&format!("Pasted {len}"));
+    }
+
+    /// GoldWave Ctrl+K: overwrite from the start marker with the clipboard.
+    pub fn overwrite(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        let Some(clip) = self.clipboard.clone() else {
+            self.say("Clipboard is empty");
+            return;
+        };
+        self.stop_for_edit();
+        let d = self.doc.as_mut().unwrap();
+        let at = d.selection().start;
+        d.overwrite(at, &clip);
+        let len = self.fmt(clip.len());
+        self.edited(&format!("Overwrote {len}"));
+    }
+
+    /// Replace the selection with the clipboard.
+    pub fn replace_selection(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        let Some(clip) = self.clipboard.clone() else {
+            self.say("Clipboard is empty");
+            return;
+        };
+        self.stop_for_edit();
+        if self.doc.as_mut().unwrap().replace_selection(&clip) {
+            let len = self.fmt(clip.len());
+            self.edited(&format!("Replaced with {len}"));
+        } else {
+            self.say("No selection");
+        }
+    }
+
     /// Apply new settings from the dialog and save them.
     pub fn apply_settings(&mut self, new: Settings) {
         let old = std::mem::replace(&mut self.settings, new.clone());
@@ -1129,8 +1281,10 @@ pub fn open_path(path: PathBuf) {
         s.stop_for_edit();
         s.say("Loading");
     });
-    let _busy = BusyCursor::new(None);
-    let result = io::load(&path);
+    let result = {
+        let path = path.clone();
+        crate::progress::run("Opening", move |p| io::load_with(&path, p))
+    };
     with(|s| match result {
         Ok(audio) => {
             let doc = Document::new(audio, Some(path));
@@ -1144,6 +1298,7 @@ pub fn open_path(path: PathBuf) {
             s.set_doc(doc);
             s.say(&msg);
         }
+        Err(e) if e.is_cancelled() => s.say("Opening cancelled"),
         Err(e) => s.say(&format!("Could not open {}: {e}", path.display())),
     });
 }
@@ -1191,8 +1346,10 @@ pub fn save(ask: bool) -> bool {
     };
     let Some((target, fmt)) = target else { return false };
     let audio = with(|s| s.doc.as_ref().unwrap().audio().clone()).unwrap();
-    let _busy = BusyCursor::new(None);
-    let r = io::save(&target, &audio, fmt);
+    let r = {
+        let target = target.clone();
+        crate::progress::run("Saving", move |p| io::save_with(&target, &audio, fmt, p))
+    };
     with(|s| match r {
         Ok(()) => {
             s.save_format = fmt;
@@ -1202,6 +1359,10 @@ pub fn save(ask: bool) -> bool {
             s.refresh();
             s.say("Saved");
             true
+        }
+        Err(e) if e.is_cancelled() => {
+            s.say("Save cancelled; the file was not changed");
+            false
         }
         Err(e) => {
             s.say(&format!("Save failed: {e}"));
@@ -1221,11 +1382,12 @@ pub fn save_selection() {
     };
     let Some((target, fmt)) = ask_save_path(&frame, "Save selection as", fmt) else { return };
     let r = {
-        let _busy = BusyCursor::new(None);
-        io::save(&target, &clip, fmt)
+        let target = target.clone();
+        crate::progress::run("Saving selection", move |p| io::save_with(&target, &clip, fmt, p))
     };
     with(|s| match r {
         Ok(()) => s.say("Selection saved"),
+        Err(e) if e.is_cancelled() => s.say("Save cancelled; the file was not changed"),
         Err(e) => s.say(&format!("Save failed: {e}")),
     });
 }

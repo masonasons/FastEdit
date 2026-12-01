@@ -161,20 +161,30 @@ pub fn run_generator(g: &'static dyn Effect) {
         return;
     };
     let frames = (choice.seconds * rate as f64).round() as usize;
-    let audio = {
-        let _busy = BusyCursor::new(None);
-        fastedit_dsp::generate(g, &values, rate, channels, frames)
-    };
     let name = g.plain_name().trim_end_matches("...").to_string();
-    crate::generate::place(&name, audio, choice.placement);
+    let result = crate::progress::run(&format!("Generating {name}"), move |p| {
+        fastedit_dsp::generate_with(g, &values, rate, channels, frames, p)
+    });
+    match result {
+        Ok(audio) => crate::generate::place(&name, audio, choice.placement),
+        Err(_) => {
+            with(|s| s.say("Cancelled"));
+        }
+    }
 }
 
 fn apply(effect: &'static dyn Effect, values: &[f32], audio: &Audio, range: Range<usize>) {
     LAST_APPLIED.with(|l| *l.borrow_mut() = Some((effect, values.to_vec())));
     let name = effect.plain_name();
-    let rendered = {
-        let _busy = BusyCursor::new(None);
-        fastedit_dsp::apply(effect, values, audio, range)
+    let result = {
+        let (values, audio) = (values.to_vec(), audio.clone());
+        crate::progress::run(&format!("Applying {name}"), move |p| {
+            fastedit_dsp::apply_with(effect, &values, &audio, range, p)
+        })
+    };
+    let Ok(rendered) = result else {
+        with(|s| s.say(&format!("{name} cancelled; nothing was changed")));
+        return;
     };
     with(|s| {
         let d = s.doc.as_mut().unwrap();

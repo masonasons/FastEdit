@@ -5,7 +5,9 @@ pub mod audio;
 pub mod document;
 mod encode;
 pub mod io;
+pub mod progress;
 pub mod time;
 
 pub use audio::{Audio, AudioBuilder};
 pub use document::{Document, MixOptions, Selection};
+pub use progress::{Cancelled, Progress};

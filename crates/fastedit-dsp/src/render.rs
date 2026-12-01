@@ -2,22 +2,42 @@
 
 use std::ops::Range;
 
-use fastedit_core::{Audio, AudioBuilder};
+use fastedit_core::{Audio, AudioBuilder, Cancelled, Progress};
 
 use crate::{Ctx, Effect, ParamKind, Render};
 
 const BLOCK: usize = 4096;
 /// Tail samples quieter than this are trimmed (≈ -96 dBFS).
 const TAIL_FLOOR: f32 = 1.6e-5;
+/// Frames scanned for the peak between progress checks.
+const SCAN_BLOCK: usize = 1 << 16;
+/// The peak scan counts as this fraction of a frame of processing.
+const SCAN_WEIGHT: usize = 4;
 
 /// Analyse `range` of `audio` to build the processor context.
 pub fn prepare_ctx(audio: &Audio, range: Range<usize>) -> Ctx {
-    Ctx {
-        rate: audio.rate() as f32,
-        channels: audio.channels(),
-        range_len: range.len() as u64,
-        peak: audio.peak(range),
+    match prepare_ctx_with(audio, range, &Progress::none()) {
+        Ok(ctx) => ctx,
+        Err(Cancelled) => unreachable!("Progress::none never cancels"),
     }
+}
+
+/// [`prepare_ctx`], scanning in blocks: progress goes up from 0 by a
+/// [`SCAN_WEIGHT`]th of a unit per frame.
+fn prepare_ctx_with(audio: &Audio, range: Range<usize>, progress: &Progress) -> Result<Ctx, Cancelled> {
+    let mut peak = vec![0.0f32; audio.channels()];
+    let mut at = range.start;
+    let scan_end = range.end.min(audio.len());
+    while at < scan_end {
+        progress.check()?;
+        let end = (at + SCAN_BLOCK).min(scan_end);
+        for (p, q) in peak.iter_mut().zip(audio.peak(at..end)) {
+            *p = p.max(q);
+        }
+        at = end;
+        progress.set_done(((at - range.start) / SCAN_WEIGHT) as u64);
+    }
+    Ok(Ctx { rate: audio.rate() as f32, channels: audio.channels(), range_len: range.len() as u64, peak })
 }
 
 /// Result of rendering: replace `replace` in the source with `audio`.
@@ -29,19 +49,59 @@ pub struct Rendered {
 /// Run `effect` over `range` of `audio`. Effects with tails mix the tail
 /// into whatever follows the range, extending the file only past its end.
 pub fn apply(effect: &dyn Effect, params: &[f32], audio: &Audio, range: Range<usize>) -> Rendered {
+    match apply_with(effect, params, audio, range, &Progress::none()) {
+        Ok(r) => r,
+        Err(Cancelled) => unreachable!("Progress::none never cancels"),
+    }
+}
+
+/// [`apply`], reporting progress and checking for pause and cancel every
+/// block.
+///
+/// Whole-selection (offline) effects report through
+/// [`Effect::offline_progress`]. Streamed effects count frames: a quarter
+/// per frame for the peak scan (stage "Analysing"), one per frame for the
+/// range and the latency flush ("Applying"), and, for effects with a tail,
+/// one per frame of the longest tail possible ("Rendering tail"); a tail
+/// that dies away sooner jumps to the end.
+pub fn apply_with(
+    effect: &dyn Effect,
+    params: &[f32],
+    audio: &Audio,
+    range: Range<usize>,
+    progress: &Progress,
+) -> Result<Rendered, Cancelled> {
     let nch = audio.channels();
-    let ctx = prepare_ctx(audio, range.clone());
+    progress.set_done(0);
+    progress.set_total(0);
 
     if effect.render() == Render::Offline {
+        progress.set_stage("Applying");
+        progress.check()?;
         let mut chans: Vec<Vec<f32>> = vec![Vec::with_capacity(range.len()); nch];
         audio.for_each_chunk(range.clone(), |_, c| {
             for (d, s) in chans.iter_mut().zip(c) {
                 d.extend_from_slice(s);
             }
         });
-        effect.offline(&mut chans, params, audio.rate() as f32);
-        return Rendered { audio: Audio::from_planar(audio.rate(), chans), replace: range };
+        effect.offline_progress(&mut chans, params, audio.rate() as f32, progress)?;
+        let rendered = Rendered { audio: Audio::from_planar(audio.rate(), chans), replace: range };
+        progress.finish();
+        return Ok(rendered);
     }
+
+    let tail_secs = match effect.render() {
+        Render::Tail(s) => s,
+        _ => 0.0,
+    };
+    let tail_max = if tail_secs > 0.0 { (tail_secs * audio.rate() as f32) as usize } else { 0 };
+    // The share of each phase, as described above; the latency is only
+    // known once the processor exists, so it's added then.
+    let scan_share = (range.len() / SCAN_WEIGHT) as u64;
+    progress.set_total(scan_share + range.len() as u64 + tail_max as u64);
+    progress.set_stage("Analysing");
+    let ctx = prepare_ctx_with(audio, range.clone(), progress)?;
+    progress.set_stage("Applying");
 
     let mut proc = effect.create(&ctx, params);
     proc.reset();
@@ -53,8 +113,13 @@ pub fn apply(effect: &dyn Effect, params: &[f32], audio: &Audio, range: Range<us
     let latency = proc.latency();
     let mut skip = latency;
     let total = range.len() + latency;
+    let main_base = scan_share;
+    let tail_base = main_base + total as u64;
+    progress.set_total(tail_base + tail_max as u64);
+    progress.set_done(main_base);
     let mut done = 0;
     while done < total {
+        progress.check()?;
         let n = BLOCK.min(total - done);
         let mut bufs: Vec<&mut [f32]> = scratch.iter_mut().map(|v| &mut v[..n]).collect();
         let real = n.min(range.len().saturating_sub(done));
@@ -73,18 +138,17 @@ pub fn apply(effect: &dyn Effect, params: &[f32], audio: &Audio, range: Range<us
             out.push(&refs);
         }
         done += n;
+        progress.set_done(main_base + done as u64);
     }
 
-    let tail_secs = match effect.render() {
-        Render::Tail(s) => s,
-        _ => 0.0,
-    };
-    if tail_secs <= 0.0 {
-        return Rendered { audio: out.finish(), replace: range };
+    if tail_max == 0 {
+        let rendered = Rendered { audio: out.finish(), replace: range };
+        progress.finish();
+        return Ok(rendered);
     }
 
     // Render the tail with silent input, then trim it to where it decays.
-    let tail_max = (tail_secs * audio.rate() as f32) as usize;
+    progress.set_stage("Rendering tail");
     // Give up once it has been silent for a second plus every delay the
     // effect is set to (in ms), so a long echo's repeats are still waited for.
     let delays: f32 = effect
@@ -99,6 +163,7 @@ pub fn apply(effect: &dyn Effect, params: &[f32], audio: &Audio, range: Range<us
     let mut done = 0;
     let mut last_loud = 0;
     while done < tail_max {
+        progress.check()?;
         let n = BLOCK.min(tail_max - done);
         for v in scratch.iter_mut() {
             v[..n].fill(0.0);
@@ -114,6 +179,7 @@ pub fn apply(effect: &dyn Effect, params: &[f32], audio: &Audio, range: Range<us
             tail[ch].extend_from_slice(b);
         }
         done += n;
+        progress.set_done(tail_base + done as u64);
         if !block_loud && done - last_loud > quiet_limit {
             break;
         }
@@ -133,13 +199,18 @@ pub fn apply(effect: &dyn Effect, params: &[f32], audio: &Audio, range: Range<us
     });
     let refs: Vec<&[f32]> = tail.iter().map(Vec::as_slice).collect();
     out.push(&refs);
-    Rendered { audio: out.finish(), replace: range.start..follow.end }
+    let rendered = Rendered { audio: out.finish(), replace: range.start..follow.end };
+    progress.finish();
+    Ok(rendered)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::registry;
+    use crate::test_util::{assert_complete, cancel_when, samples, wait_for, watched};
 
     fn tone(n: usize) -> Audio {
         let s: Vec<f32> = (0..n).map(|i| (i as f32 * 0.03).sin() * 0.5).collect();
@@ -217,6 +288,223 @@ mod tests {
         let e = registry().iter().find(|e| e.id() == "reverse").unwrap();
         let r = apply(*e, &[], &a, 0..3);
         assert_eq!(r.audio.sample(0, 0), 3.0);
+    }
+
+    fn effect(id: &str) -> &'static dyn Effect {
+        *registry().iter().find(|e| e.id() == id).unwrap()
+    }
+
+    /// `secs` of stereo tone, sharing one block of storage.
+    fn long_tone(secs: usize) -> Audio {
+        let block = tone(fastedit_core::audio::BLOCK_FRAMES);
+        let mut a = Audio::empty(44100, 2);
+        while a.len() < secs * 44100 {
+            a.insert(a.len(), &block);
+        }
+        a.crop(0..secs * 44100);
+        a
+    }
+
+    /// Every effect, through `apply_with`: the same result as `apply`, the
+    /// progress never past its total and complete at the end.
+    #[test]
+    fn every_effect_reports_progress_to_the_end() {
+        let a = tone(60_000);
+        for e in registry() {
+            let p = Progress::new();
+            let (r, _) = watched(&p, || apply_with(*e, &e.defaults(), &a, 1000..50_000, &p));
+            let r = r.unwrap();
+            assert_complete(&p, e.id());
+            let plain = apply(*e, &e.defaults(), &a, 1000..50_000);
+            assert_eq!(r.replace, plain.replace, "{}", e.id());
+            assert_eq!(samples(&r.audio), samples(&plain.audio), "{}", e.id());
+        }
+    }
+
+    /// A long streamed effect (with a tail), a long one with latency and a
+    /// long whole-selection one each stop promptly when cancelled part way,
+    /// and at once when cancelled before they start.
+    #[test]
+    fn apply_with_cancels_quickly_on_long_input() {
+        let a = long_tone(300);
+        for id in ["echo", "auto_gain", "reverse"] {
+            let e = effect(id);
+            let p = Progress::new();
+            p.cancel();
+            let t = Instant::now();
+            assert!(matches!(apply_with(e, &e.defaults(), &a, 0..a.len(), &p), Err(Cancelled)), "{id}");
+            assert!(t.elapsed() < Duration::from_millis(100), "{id}: {:?} to notice", t.elapsed());
+
+            let a2 = a.clone();
+            let (r, took) = cancel_when(
+                |p| p.fraction().is_some_and(|f| f > 0.3),
+                move |p| apply_with(e, &e.defaults(), &a2, 0..a2.len(), p).map(|r| r.audio.len()),
+            );
+            assert_eq!(r, Err(Cancelled), "{id}");
+            assert!(took < Duration::from_millis(500), "{id}: took {took:?} to stop");
+        }
+    }
+
+    /// Writes a constant 0.5 (so its tail never dies away) and takes 1 ms
+    /// per block, so each phase lasts long enough to catch.
+    struct Slow;
+    struct SlowProc;
+    impl crate::Processor for SlowProc {
+        fn set_params(&mut self, _: &[f32]) {}
+        fn reset(&mut self) {}
+        fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+            std::thread::sleep(Duration::from_millis(1));
+            for b in bufs.iter_mut() {
+                b.fill(0.5);
+            }
+        }
+    }
+    impl Effect for Slow {
+        fn id(&self) -> &'static str {
+            "slow"
+        }
+        fn name(&self) -> &'static str {
+            "Slow"
+        }
+        fn category(&self) -> crate::Category {
+            crate::Category::Special
+        }
+        fn render(&self) -> Render {
+            Render::Tail(5.0)
+        }
+        fn create(&self, _: &Ctx, _: &[f32]) -> Box<dyn crate::Processor> {
+            Box::new(SlowProc)
+        }
+    }
+
+    /// Stages in order, a tail that takes its share of the bar, and a cancel
+    /// caught in each phase.
+    #[test]
+    fn apply_with_stages_and_cancel_in_each_phase() {
+        let a = long_tone(2);
+        let range = 0..a.len();
+        let p = Progress::new();
+        let stages = std::sync::Mutex::new(Vec::<String>::new());
+        let (r, between) = watched(&p, || {
+            let q = p.clone();
+            let watcher = std::thread::spawn(move || {
+                let mut seen: Vec<String> = Vec::new();
+                while q.fraction() != Some(1.0) {
+                    let s = q.stage();
+                    if seen.last() != Some(&s) {
+                        seen.push(s);
+                    }
+                    std::thread::yield_now();
+                }
+                seen
+            });
+            let r = apply_with(&Slow, &[], &a, range.clone(), &p);
+            *stages.lock().unwrap() = watcher.join().unwrap();
+            r
+        });
+        let r = r.unwrap();
+        assert_complete(&p, "slow");
+        assert!(between > 10);
+        // The whole tail (5 s, never quiet) is rendered.
+        assert_eq!(r.audio.len(), a.len() + 5 * 44100);
+        let stages = stages.into_inner().unwrap();
+        let stages: Vec<&str> = stages.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+        assert!(stages.ends_with(&["Applying", "Rendering tail"]), "{stages:?}");
+
+        for (stage, after) in [("Applying", 0.1), ("Rendering tail", 0.5)] {
+            let (a2, r2) = (a.clone(), range.clone());
+            let (r, took) = cancel_when(
+                move |p| p.stage() == stage && p.fraction().is_some_and(|f| f > after),
+                move |p| apply_with(&Slow, &[], &a2, r2.clone(), p).map(|r| r.audio.len()),
+            );
+            assert_eq!(r, Err(Cancelled), "{stage}");
+            assert!(took < Duration::from_millis(100), "{stage}: took {took:?}");
+        }
+    }
+
+    /// Paused part way, `apply_with` stops advancing; resumed, it finishes
+    /// with the same result.
+    #[test]
+    fn apply_with_pauses_and_resumes() {
+        let a = long_tone(2);
+        let p = Progress::new();
+        p.set_paused(true);
+        let (q, a2) = (p.clone(), a.clone());
+        let worker = std::thread::spawn(move || apply_with(&Slow, &[], &a2, 0..a2.len(), &q).map(|r| samples(&r.audio)));
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(p.done(), 0, "started while paused");
+        assert!(!worker.is_finished());
+        p.set_paused(false);
+        wait_for("some progress", || p.fraction().is_some_and(|f| f > 0.3));
+        p.set_paused(true);
+        std::thread::sleep(Duration::from_millis(100));
+        let held = p.done();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(p.done(), held, "advanced while paused");
+        assert!(!worker.is_finished(), "finished while paused");
+        p.set_paused(false);
+        let out = worker.join().unwrap().unwrap();
+        assert_complete(&p, "resumed");
+        assert_eq!(out, samples(&apply(&Slow, &[], &a, 0..a.len()).audio));
+    }
+
+    #[test]
+    fn generate_with_reports_and_cancels() {
+        for g in crate::generators() {
+            let p = Progress::new();
+            let (out, _) = watched(&p, || crate::generate_with(*g, &g.defaults(), 44100, 2, 441_000, &p));
+            let out = out.unwrap();
+            assert_complete(&p, g.id());
+            assert_eq!(p.stage(), "Generating");
+            assert_eq!(samples(&out), samples(&crate::generate(*g, &g.defaults(), 44100, 2, 441_000)));
+
+            let p = Progress::new();
+            p.cancel();
+            assert!(crate::generate_with(*g, &g.defaults(), 44100, 2, 441_000, &p).is_err());
+            let (r, took) = cancel_when(
+                |p| p.done() > 0,
+                move |p| crate::generate_with(*g, &g.defaults(), 44100, 2, 44100 * 600, p).map(|a| a.len()),
+            );
+            assert_eq!(r, Err(Cancelled), "{}", g.id());
+            assert!(took < Duration::from_millis(200), "{}: took {took:?}", g.id());
+        }
+    }
+
+    /// Reverse swaps in blocks: the same as reversing each channel whole, at
+    /// lengths around the block size, odd and even.
+    #[test]
+    fn reverse_in_blocks_matches_a_plain_reverse() {
+        let e = effect("reverse");
+        let b = crate::effects::OFFLINE_BLOCK;
+        for n in [0, 1, 2, 3, 100, 2 * b - 1, 2 * b, 2 * b + 1, 5 * b + 7] {
+            let x: Vec<Vec<f32>> = (0..2).map(|c| (0..n).map(|i| (i * 2 + c) as f32).collect()).collect();
+            let mut got = x.clone();
+            let p = Progress::new();
+            e.offline_progress(&mut got, &[], 44100.0, &p).unwrap();
+            let want: Vec<Vec<f32>> = x.iter().map(|c| c.iter().rev().copied().collect()).collect();
+            assert!(got == want, "length {n}");
+            assert_eq!(p.done(), p.total().unwrap_or(0), "length {n}");
+        }
+    }
+
+    /// Trim Silence scans in from each end in blocks: silence many blocks
+    /// long is trimmed just as before.
+    #[test]
+    fn trim_silence_scans_long_silence_in_blocks() {
+        let e = effect("trim_silence");
+        let pad = 3 * crate::effects::OFFLINE_BLOCK + 123;
+        let mut x = vec![0.0f32; pad];
+        x.extend((0..1000).map(|i| ((i as f32) * 0.3).sin() * 0.5));
+        x.extend(vec![0.0f32; pad + 77]);
+        let loud: Vec<usize> = x.iter().enumerate().filter(|(_, s)| s.abs() > crate::db_to_gain(-40.0)).map(|(i, _)| i).collect();
+        let (first, last) = (loud[0], *loud.last().unwrap());
+        let mut v = vec![x.clone(), vec![0.0; x.len()]];
+        let p = Progress::new();
+        let (r, _) = watched(&p, || e.offline_progress(&mut v, &[2.0, -40.0, 0.0], 44100.0, &p));
+        r.unwrap();
+        assert_complete(&p, "trim");
+        assert_eq!(v[0], x[first..=last]);
+        assert_eq!(v[1].len(), v[0].len());
     }
 
     /// An echo longer than the selection plus a second still gets its
