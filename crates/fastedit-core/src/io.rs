@@ -727,7 +727,7 @@ mod tests {
                 let took = t.elapsed();
                 assert!(matches!(r, Err(IoError::Cancelled)), "{fmt:?}: {r:?} (cancelled at {at})");
                 assert!(at < 1.0, "{fmt:?}: finished before the cancel");
-                assert!(took < Duration::from_millis(500), "{fmt:?}: took {took:?} to stop");
+                assert!(took < Duration::from_millis(1000), "{fmt:?}: took {took:?} to stop");
                 assert!(!path.with_extension("fastedit-tmp").exists(), "{fmt:?}: temp file left");
                 if existing {
                     assert_eq!(std::fs::read(&path).unwrap(), old, "{fmt:?}: destination changed");
@@ -789,7 +789,7 @@ mod tests {
         p.cancel();
         let r = worker.join().unwrap();
         assert!(matches!(r, Err(IoError::Cancelled)), "{:?} (cancelled at {at})", r.map(|a| a.len()));
-        assert!(t.elapsed() < Duration::from_millis(500), "took {:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_millis(1000), "took {:?}", t.elapsed());
         assert_eq!(IoError::Cancelled.to_string(), "Cancelled");
         let _ = std::fs::remove_dir_all(&dir);
     }

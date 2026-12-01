@@ -16,6 +16,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
+  # wxDragon builds wxWidgets from source (the slowest part of a cold build).
+  # Keep its source and build folders outside target/ and cache them on their
+  # own, so even a full Rust rebuild doesn't recompile wxWidgets.
+  WXWIDGETS_DIR: ${{ github.workspace }}/.wxcache/src
+  WXWIDGETS_BUILD_DIR: ${{ github.workspace }}/.wxcache/build
+  WXDRAGON_SYS_BUILD_DIR: ${{ github.workspace }}/.wxcache/sys
 
 jobs:
   windows:
@@ -33,9 +39,17 @@ jobs:
       # MSVC's flag for it, so use a current release everywhere.
       - uses: lukka/get-cmake@latest
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache wxWidgets build
+        uses: actions/cache@v4
+        with:
+          path: .wxcache
+          key: wx-windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: wx-windows-
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-release
+          # Keep what compiled even if a later step fails.
+          cache-on-failure: true
       - name: Test
         run: cargo test --workspace --release
       - name: Build
@@ -67,9 +81,17 @@ jobs:
       # MSVC's flag for it, so use a current release everywhere.
       - uses: lukka/get-cmake@latest
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache wxWidgets build
+        uses: actions/cache@v4
+        with:
+          path: .wxcache
+          key: wx-macos-${{ hashFiles('Cargo.lock') }}
+          restore-keys: wx-macos-
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-release
+          # Keep what compiled even if a later step fails.
+          cache-on-failure: true
       - name: Test
         run: cargo test --workspace --release
       - name: Build app bundle
@@ -98,9 +120,17 @@ jobs:
             libgl-dev libegl-dev libwayland-dev
       - uses: lukka/get-cmake@latest
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache wxWidgets build
+        uses: actions/cache@v4
+        with:
+          path: .wxcache
+          key: wx-linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: wx-linux-
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-release
+          # Keep what compiled even if a later step fails.
+          cache-on-failure: true
       - name: Test
         run: cargo test --workspace --release
       - name: Build

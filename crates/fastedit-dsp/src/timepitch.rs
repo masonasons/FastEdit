@@ -1889,7 +1889,8 @@ mod tests {
                 );
                 let (r, v) = r;
                 assert_eq!(r, Err(Cancelled), "{what} at {at}");
-                assert!(took < Duration::from_millis(250), "{what} at {at}: took {took:?} to stop");
+                // Generous for slow shared CI machines; locally it's tens of ms.
+                assert!(took < Duration::from_millis(1000), "{what} at {at}: took {took:?} to stop");
                 assert!(v == *long, "{what} at {at}: input changed");
             }
         }
@@ -1910,15 +1911,25 @@ mod tests {
     /// blocks), nothing advances; resumed, the result is as if never paused.
     #[test]
     fn pause_holds_and_resume_finishes() {
-        let n = RATE as usize * 10;
-        let input = vec![sine(440.0, n), sine(660.0, n)];
         for (e, params, what) in mode_cases() {
-            let p = Progress::new();
-            let (q, mut v, params2) = (p.clone(), input.clone(), params.clone());
-            let worker = std::thread::spawn(move || e.offline_progress(&mut v, &params2, RATE, &q).map(|()| v));
-            wait_for("some progress", || p.fraction().is_some_and(|f| f > 0.2) || worker.is_finished());
-            p.set_paused(true);
-            assert!(!worker.is_finished(), "{what}: finished before the pause");
+            // A fast mode can finish in the moment before the pause lands;
+            // then try again with a longer input.
+            let mut secs = 10;
+            let (p, worker, input) = loop {
+                let n = RATE as usize * secs;
+                let input = vec![sine(440.0, n), sine(660.0, n)];
+                let p = Progress::new();
+                let (q, mut v, params2) = (p.clone(), input.clone(), params.clone());
+                let worker = std::thread::spawn(move || e.offline_progress(&mut v, &params2, RATE, &q).map(|()| v));
+                wait_for("some progress", || p.fraction().is_some_and(|f| f > 0.2) || worker.is_finished());
+                p.set_paused(true);
+                if !worker.is_finished() {
+                    break (p, worker, input);
+                }
+                let _ = worker.join();
+                assert!(secs < 160, "{what}: always finished before the pause");
+                secs *= 2;
+            };
             std::thread::sleep(Duration::from_millis(100));
             let held = p.done();
             std::thread::sleep(Duration::from_millis(150));

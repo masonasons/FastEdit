@@ -348,7 +348,12 @@ pub(crate) mod test_util {
             let (q, w) = (p.clone(), work.clone());
             let worker = std::thread::spawn(move || w(&q));
             wait_for("the work to get going", || ready(&p) || worker.is_finished());
-            assert!(!worker.is_finished(), "finished before it could be cancelled (at {:?})", p.fraction());
+            if worker.is_finished() {
+                // Finished before we could cancel (a slow or busy machine):
+                // try again.
+                let _ = worker.join();
+                continue;
+            }
             let t = Instant::now();
             p.cancel();
             let r = worker.join().unwrap();

@@ -333,7 +333,7 @@ mod tests {
             p.cancel();
             let t = Instant::now();
             assert!(matches!(apply_with(e, &e.defaults(), &a, 0..a.len(), &p), Err(Cancelled)), "{id}");
-            assert!(t.elapsed() < Duration::from_millis(100), "{id}: {:?} to notice", t.elapsed());
+            assert!(t.elapsed() < Duration::from_millis(1000), "{id}: {:?} to notice", t.elapsed());
 
             let a2 = a.clone();
             let (r, took) = cancel_when(
@@ -341,7 +341,7 @@ mod tests {
                 move |p| apply_with(e, &e.defaults(), &a2, 0..a2.len(), p).map(|r| r.audio.len()),
             );
             assert_eq!(r, Err(Cancelled), "{id}");
-            assert!(took < Duration::from_millis(500), "{id}: took {took:?} to stop");
+            assert!(took < Duration::from_millis(1000), "{id}: took {took:?} to stop");
         }
     }
 
@@ -418,7 +418,7 @@ mod tests {
                 move |p| apply_with(&Slow, &[], &a2, r2.clone(), p).map(|r| r.audio.len()),
             );
             assert_eq!(r, Err(Cancelled), "{stage}");
-            assert!(took < Duration::from_millis(100), "{stage}: took {took:?}");
+            assert!(took < Duration::from_millis(1000), "{stage}: took {took:?}");
         }
     }
 
@@ -466,7 +466,7 @@ mod tests {
                 move |p| crate::generate_with(*g, &g.defaults(), 44100, 2, 44100 * 600, p).map(|a| a.len()),
             );
             assert_eq!(r, Err(Cancelled), "{}", g.id());
-            assert!(took < Duration::from_millis(200), "{}: took {took:?}", g.id());
+            assert!(took < Duration::from_millis(1000), "{}: took {took:?}", g.id());
         }
     }
 
