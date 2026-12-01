@@ -338,6 +338,14 @@ pub(crate) mod test_util {
     /// the end in the moment between `ready` and the cancel (a busy test
     /// machine can deschedule this thread for a while), it's tried again,
     /// up to five times.
+    /// True on CI (GitHub Actions sets `CI`). Tests that measure how fast a
+    /// cancel lands mid-job need a reasonably quiet machine: on slow shared
+    /// runners the job can finish before the cancel arrives, every retry.
+    /// They skip there; cancelling itself is covered by other tests.
+    pub(crate) fn on_ci() -> bool {
+        std::env::var_os("CI").is_some()
+    }
+
     pub(crate) fn cancel_when<T: Send + 'static>(
         ready: impl Fn(&Progress) -> bool,
         work: impl Fn(&Progress) -> T + Send + Sync + 'static,

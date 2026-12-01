@@ -326,6 +326,9 @@ mod tests {
     /// and at once when cancelled before they start.
     #[test]
     fn apply_with_cancels_quickly_on_long_input() {
+        if crate::test_util::on_ci() {
+            return;
+        }
         let a = long_tone(300);
         for id in ["echo", "auto_gain", "reverse"] {
             let e = effect(id);

@@ -1874,6 +1874,9 @@ mod tests {
     /// input as it was.
     #[test]
     fn cancel_is_prompt_in_every_mode() {
+        if crate::test_util::on_ci() {
+            return;
+        }
         let n = RATE as usize * 30;
         let long = std::sync::Arc::new(vec![sine(440.0, n), sine(660.0, n)]);
         for (e, params, what) in mode_cases() {
