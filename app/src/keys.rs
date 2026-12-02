@@ -223,6 +223,9 @@ pub fn command(id: i32) {
             with(|s| s.set_channel_mask(fastedit_core::ChannelMask::ALL));
         }
         ids::SELECT_CHANNELS => dialogs::select_channels(),
+        ids::CROSSFADE => dialogs::crossfade(),
+        ids::PLAYBACK_RATE => dialogs::playback_rate(),
+        ids::RESAMPLE => dialogs::resample(),
         ids::LOOP_SET => {
             with(|s| s.loop_to_selection());
         }

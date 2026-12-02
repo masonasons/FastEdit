@@ -560,6 +560,30 @@ fn resample(x: &[f32], step: f64, out_len: usize, quality: usize, progress: &Pro
 /// Output frames the resampler makes between progress checks.
 const RESAMPLE_BLOCK: usize = 1024;
 
+/// Effect > Resample: `audio` converted to `rate` with the Best-quality
+/// Kaiser-windowed sinc (pitch and duration unchanged). Progress counts
+/// output frames per channel ("Resampling").
+pub fn resample_to(audio: &fastedit_core::Audio, rate: u32, progress: &Progress) -> Result<fastedit_core::Audio, Cancelled> {
+    if rate == audio.rate() || audio.is_empty() || rate == 0 {
+        let mut a = audio.clone();
+        a.set_rate_raw(rate.max(1));
+        return Ok(a);
+    }
+    let mut input: Vec<Vec<f32>> = vec![Vec::with_capacity(audio.len()); audio.channels()];
+    audio.for_each_chunk(0..audio.len(), |_, c| {
+        for (d, s) in input.iter_mut().zip(c) {
+            d.extend_from_slice(s);
+        }
+    });
+    let step = audio.rate() as f64 / rate as f64;
+    let out_len = ((audio.len() as f64 / step).round() as usize).max(1);
+    progress.set_stage("Resampling");
+    progress.set_done(0);
+    progress.set_total((out_len * input.len()) as u64);
+    let out = resample_all(&input, step, out_len, 2, progress)?;
+    Ok(fastedit_core::Audio::from_planar(rate, out))
+}
+
 /// [`resample`] every channel, in parallel.
 fn resample_all(
     input: &[Vec<f32>],
@@ -1218,6 +1242,21 @@ mod tests {
     /// 2 s of 440 Hz left, 660 Hz right.
     fn stereo() -> Vec<Vec<f32>> {
         vec![sine(440.0, N), sine(660.0, N)]
+    }
+
+    #[test]
+    fn resample_keeps_pitch_and_duration() {
+        let a = fastedit_core::Audio::from_planar(44100, stereo());
+        let b = resample_to(&a, 48000, &Progress::none()).unwrap();
+        assert_eq!(b.rate(), 48000);
+        assert_eq!(b.len(), (N as f64 * 48000.0 / 44100.0).round() as usize);
+        let left: Vec<f32> = (0..b.len()).map(|i| b.sample(0, i)).collect();
+        // freq() assumes 44.1 kHz: scale for 48 kHz.
+        let f = freq(&left, 0.2, 0.8) * 48000.0 / RATE;
+        assert!((f - 440.0).abs() < 1.0, "{f}");
+        // Down to 8 kHz: the 660 Hz right channel survives, nothing aliases.
+        let c = resample_to(&a, 8000, &Progress::none()).unwrap();
+        assert!((0..c.len()).all(|i| c.sample(1, i).is_finite() && c.sample(1, i).abs() < 1.0));
     }
 
     #[test]

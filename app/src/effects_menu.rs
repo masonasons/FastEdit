@@ -54,7 +54,13 @@ const LAYOUT: &[Entry] = &[
     // them (no top-level letter was free for it).
     Sub(
         "&Time and Pitch",
-        &[("pitch", "&Pitch..."), ("sliding_stretch", "&Sliding Stretch..."), ("time", "&Time...")],
+        &[
+            ("pitch", "&Pitch..."),
+            ("cmd:playback_rate", "Playback &Rate..."),
+            ("cmd:resample", "R&esample..."),
+            ("sliding_stretch", "&Sliding Stretch..."),
+            ("time", "&Time..."),
+        ],
     ),
     Item("tremolo", "Tre&molo..."),
     Sub(
@@ -65,6 +71,7 @@ const LAYOUT: &[Entry] = &[
             ("fade_in", "Fade &In..."),
             ("fade_out", "Fade &Out..."),
             ("maximize", "&Maximize Volume..."),
+            ("shape_volume", "S&hape Volume..."),
             ("silence", "&Silence"),
         ],
     ),
@@ -76,7 +83,14 @@ const LAYOUT: &[Entry] = &[
 pub const ELSEWHERE: &[&str] = &["trim_silence"];
 
 /// Menu command id for the effect with this registry id.
+/// Also commands that aren't effects but live among them, as in GoldWave
+/// (`cmd:playback_rate`, `cmd:resample`).
 pub fn command_id(effect: &str) -> Option<i32> {
+    match effect {
+        "cmd:playback_rate" => return Some(ids::PLAYBACK_RATE),
+        "cmd:resample" => return Some(ids::RESAMPLE),
+        _ => {}
+    }
     fastedit_dsp::registry().iter().position(|e| e.id() == effect).map(|i| ids::EFFECT_BASE + i as i32)
 }
 

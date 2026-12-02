@@ -31,6 +31,10 @@ pub const NEXT_CHANNEL: Id = 1120;
 pub const PREV_CHANNEL: Id = 1121;
 pub const ALL_CHANNELS: Id = 1122;
 pub const SELECT_CHANNELS: Id = 1123;
+/// Edit > Crossfade; Effects > Time and Pitch > Playback Rate, Resample.
+pub const CROSSFADE: Id = 1140;
+pub const PLAYBACK_RATE: Id = 1141;
+pub const RESAMPLE: Id = 1142;
 /// Edit > Loop Points.
 pub const LOOP_SET: Id = 1130;
 pub const LOOP_SELECT: Id = 1131;

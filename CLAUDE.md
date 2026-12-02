@@ -204,6 +204,22 @@ checked).
   letter was free for it.
 - Applying an effect (any `replace_range`) leaves the cursor at the start
   of the processed part.
+- Shape Volume (`effects.rs`, Effect > Volume, H): GoldWave's drawn
+  envelope as numbers: start / middle / end volume (%), where the middle
+  is, how long it holds, fade curve (`shape_gain`, tested; 2 ms smoothing).
+- Edit > Crossfade (GoldWave's; `Document::crossfade_result` / `crossfade`,
+  `CrossfadeOptions`, `FadeCurve`, tested): duration, clipboard after or
+  before the selection, curve (None / Linear / Equal power / Logarithmic);
+  the result replaces the selection. Dialog previews the overlap with
+  pre-roll either side, looping, re-rendered 300 ms after a change.
+- Effects > Time and Pitch > Playback Rate and Resample are commands, not
+  effects (`effects_menu` accepts `cmd:` ids). Resample uses the Kaiser
+  sinc at Best (`fastedit_dsp::resample_to`) and `Document::resampled`
+  keeps markers/loop at the same times; Playback Rate just relabels the
+  rate (`set_playback_rate`). Both whole-sound and undoable.
+- Mix: offset in seconds or samples (two fields, one shown); the F4
+  preview starts a pre-roll before the mix point, loops, and re-renders
+  300 ms after any setting changes.
 - Doppler (`doppler.rs`, Effect menu D): an accessible replacement for
   GoldWave's drawn pitch curve (FastPlay has none). Offline. "Passing by"
   models a source on a straight line (speed km/h, closest distance, when

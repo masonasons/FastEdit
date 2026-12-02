@@ -13,5 +13,5 @@ pub mod time;
 pub use audio::{Audio, AudioBuilder};
 pub use channels::{ChannelMask, channel_name};
 pub use loops::LoopPoints;
-pub use document::{Document, Duck, MixOptions, Selection};
+pub use document::{CrossfadeOptions, Document, Duck, FadeCurve, MixOptions, Selection};
 pub use progress::{Cancelled, Progress};

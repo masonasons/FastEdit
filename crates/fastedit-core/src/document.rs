@@ -631,6 +631,118 @@ pub struct MixOptions {
     pub fit_len: Option<usize>,
 }
 
+/// How a crossfade fades (Edit > Crossfade).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FadeCurve {
+    /// No fading: the overlap is simply mixed (for songs already faded).
+    None,
+    #[default]
+    Linear,
+    /// Constant power through the overlap (no dip in the middle).
+    EqualPower,
+    /// Straight in decibels (from −60 dB).
+    Logarithmic,
+}
+
+impl FadeCurve {
+    /// Fade-in gain `t` of the way through (0 to 1); the fade-out is the
+    /// same curve run backwards.
+    pub fn gain_in(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            FadeCurve::None => 1.0,
+            FadeCurve::Linear => t,
+            FadeCurve::EqualPower => (t * std::f32::consts::FRAC_PI_2).sin(),
+            FadeCurve::Logarithmic => {
+                if t <= 0.0 {
+                    0.0
+                } else {
+                    10f32.powf((-60.0 + 60.0 * t) / 20.0)
+                }
+            }
+        }
+    }
+}
+
+/// Edit > Crossfade (GoldWave's).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrossfadeOptions {
+    /// How long the two overlap, in frames (shortened to fit).
+    pub frames: usize,
+    /// The clipboard goes after the selection (the selection fades out, the
+    /// clipboard fades in); otherwise before it (the clipboard fades out,
+    /// the selection fades in).
+    pub clip_after: bool,
+    pub curve: FadeCurve,
+}
+
+impl Document {
+    /// What crossfading `clip` with the selection (or the whole sound with
+    /// no selection) makes: the range it replaces, the new audio, and where
+    /// in that audio the overlap is.
+    pub fn crossfade_result(&self, clip: &Audio, opts: CrossfadeOptions) -> (Range<usize>, Audio, Range<usize>) {
+        let range = self.target_range();
+        let sel = planar(&self.audio, range.clone());
+        let clip = self.conform(clip);
+        let clip = planar(&clip, 0..clip.len());
+        let (first, second) = if opts.clip_after { (sel, clip) } else { (clip, sel) };
+        let (la, lb) = (first[0].len(), second[0].len());
+        let overlap = opts.frames.min(la).min(lb);
+        let start = la - overlap;
+        let out: Vec<Vec<f32>> = first
+            .iter()
+            .zip(&second)
+            .map(|(a, b)| {
+                let mut o = Vec::with_capacity(la + lb - overlap);
+                o.extend_from_slice(&a[..start]);
+                for i in 0..overlap {
+                    let t = if overlap > 1 { i as f32 / (overlap - 1) as f32 } else { 1.0 };
+                    let g_in = opts.curve.gain_in(t);
+                    let g_out = opts.curve.gain_in(1.0 - t);
+                    o.push(a[start + i] * g_out + b[i] * g_in);
+                }
+                o.extend_from_slice(&b[overlap..]);
+                o
+            })
+            .collect();
+        (range, Audio::from_planar(self.rate(), out), start..start + overlap)
+    }
+
+    /// Effect > Resample: take `audio`, this sound converted to another
+    /// sample rate. Markers, cursor and loop points move to the same times.
+    pub fn resampled(&mut self, audio: Audio) {
+        let ratio = audio.rate() as f64 / self.rate().max(1) as f64;
+        let new_len = audio.len();
+        let scale = |p: usize| ((p as f64 * ratio).round() as usize).min(new_len);
+        let (sel, cursor, lp) = (self.sel, self.cursor, self.loop_points);
+        self.checkpoint("Resample");
+        self.audio = audio;
+        self.sel = Selection { start: scale(sel.start), end: scale(sel.end) };
+        self.cursor = scale(cursor);
+        self.loop_points = lp.and_then(|l| {
+            LoopPoints::new(scale(l.start as usize) as u64, scale(l.end as usize) as u64)
+        });
+    }
+
+    /// Effect > Playback Rate: say the samples are at `rate` (they play
+    /// faster or slower, pitch with them; nothing is recalculated).
+    pub fn set_playback_rate(&mut self, rate: u32) -> bool {
+        if rate == 0 || rate == self.rate() {
+            return false;
+        }
+        self.checkpoint("Playback rate");
+        self.audio.set_rate_raw(rate);
+        true
+    }
+
+    /// Crossfade `clip` with the selection; the result becomes the
+    /// selection (undoable as "Crossfade").
+    pub fn crossfade(&mut self, clip: &Audio, opts: CrossfadeOptions) {
+        let (range, audio, _) = self.crossfade_result(clip, opts);
+        self.replace_range("Crossfade", range, &audio);
+    }
+}
+
 impl Default for MixOptions {
     /// At the start, full volume, nothing else.
     fn default() -> Self {
@@ -1022,6 +1134,71 @@ mod tests {
         assert!(m.sample(0, 540) < 0.2, "{}", m.sample(0, 540));
         // Back up long after the clipboard stops.
         assert!((m.sample(0, 2900) - 0.5).abs() < 0.01, "{}", m.sample(0, 2900));
+    }
+
+    #[test]
+    fn crossfade_overlaps_the_selection_and_the_clipboard() {
+        // Selection: 10 frames of 1.0. Clipboard: 10 frames of 0.5.
+        // 4-frame linear crossfade, clipboard after.
+        let mut d = Document::new(Audio::from_planar(1000, vec![vec![1.0; 20], vec![1.0; 20]]), None);
+        d.set_selection(0, 10);
+        let clip = Audio::from_planar(1000, vec![vec![0.5; 10], vec![0.5; 10]]);
+        let opts = CrossfadeOptions { frames: 4, clip_after: true, curve: FadeCurve::Linear };
+        let (range, out, overlap) = d.crossfade_result(&clip, opts);
+        assert_eq!(range, 0..10);
+        assert_eq!(out.len(), 16);
+        assert_eq!(overlap, 6..10);
+        assert_eq!(out.sample(0, 5), 1.0, "before the overlap: the selection");
+        assert_eq!(out.sample(0, 6), 1.0, "overlap starts all selection");
+        assert!((out.sample(0, 9) - 0.5).abs() < 1e-6, "and ends all clipboard");
+        assert_eq!(out.sample(0, 15), 0.5);
+        // Applied: replaces the selection, the rest of the sound follows.
+        d.crossfade(&clip, opts);
+        assert_eq!(d.len(), 26);
+        assert_eq!(d.selection().range(), 0..16);
+        assert_eq!(d.audio().sample(1, 20), 1.0);
+        d.undo();
+        assert_eq!(d.len(), 20);
+    }
+
+    #[test]
+    fn resample_and_playback_rate_keep_times_or_samples() {
+        let mut d = counting_stereo(1000).with_loop_points(LoopPoints::new(100, 500));
+        d.set_selection(200, 400);
+        d.set_cursor(200);
+        // Resampled to double the rate: same times, twice the frames.
+        let doubled = Audio::from_planar(2000, vec![vec![0.0; 2000], vec![0.0; 2000]]);
+        d.resampled(doubled);
+        assert_eq!((d.rate(), d.len()), (2000, 2000));
+        assert_eq!(d.selection().range(), 400..800);
+        assert_eq!(d.cursor(), 400);
+        assert_eq!(d.loop_points(), LoopPoints::new(200, 1000));
+        d.undo();
+        assert_eq!((d.rate(), d.len(), d.selection().range()), (1000, 1000, 200..400));
+        // Playback rate: same samples, new rate.
+        assert!(d.set_playback_rate(500));
+        assert_eq!((d.rate(), d.len()), (500, 1000));
+        assert!(!d.set_playback_rate(500), "no change");
+        d.undo();
+        assert_eq!(d.rate(), 1000);
+    }
+
+    #[test]
+    fn crossfade_before_and_curves() {
+        let d = Document::new(Audio::from_planar(1000, vec![vec![1.0; 10]]), None);
+        let clip = Audio::from_planar(1000, vec![vec![0.0; 10]]);
+        // Clipboard first: it fades out while the sound fades in.
+        let opts = CrossfadeOptions { frames: 10, clip_after: false, curve: FadeCurve::EqualPower };
+        let (_, out, overlap) = d.crossfade_result(&clip, opts);
+        assert_eq!((out.len(), overlap), (10, 0..10));
+        assert!(out.sample(0, 0).abs() < 1e-6 && (out.sample(0, 9) - 1.0).abs() < 1e-6);
+        // Equal power keeps the level up in the middle.
+        assert!((FadeCurve::EqualPower.gain_in(0.5) - 0.7071).abs() < 1e-3);
+        assert_eq!(FadeCurve::None.gain_in(0.0), 1.0);
+        assert_eq!(FadeCurve::Logarithmic.gain_in(0.0), 0.0);
+        // A crossfade longer than either part is shortened to fit.
+        let long = CrossfadeOptions { frames: 1000, clip_after: true, curve: FadeCurve::Linear };
+        assert_eq!(d.crossfade_result(&clip, long).1.len(), 10);
     }
 
     #[test]

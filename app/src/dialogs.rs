@@ -402,10 +402,12 @@ pub fn select_channels() {
 }
 
 /// The Mix dialog's settings, remembered between uses.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct MixSettings {
     at_start_marker: bool,
     offset_secs: f64,
+    /// The offset is typed in samples rather than seconds.
+    offset_in_samples: bool,
     volume_db: f64,
     /// The original audio's volume under the mix.
     original_db: f64,
@@ -422,6 +424,7 @@ thread_local! {
         std::cell::Cell::new(MixSettings {
             at_start_marker: false,
             offset_secs: 0.0,
+            offset_in_samples: false,
             volume_db: 0.0,
             original_db: 0.0,
             duck: false,
@@ -436,9 +439,10 @@ thread_local! {
 /// Edit > Mix (Ctrl+M): mix the clipboard into the sound, GoldWave style:
 /// where it starts (cursor or start marker, plus an offset), its volume and
 /// the original audio's volume under it, invert, and trim/loop to fit the
-/// selection. F4 previews the mixed part.
+/// selection. F4 previews from a pre-roll before the mix point, looping, and
+/// follows changed settings.
 pub fn mix() {
-    let Some(Some((f, rate, has_sel))) = with(|s| {
+    let Some(Some((f, rate, has_sel, roll_secs))) = with(|s| {
         if !s.need_doc() {
             return None;
         }
@@ -448,15 +452,29 @@ pub fn mix() {
         }
         s.stop_for_edit();
         let d = s.doc.as_ref().unwrap();
-        Some((s.frame, d.rate(), !d.selection().is_empty()))
+        Some((s.frame, d.rate(), !d.selection().is_empty(), s.settings.roll_secs))
     }) else {
         return;
     };
     let last = LAST_MIX.with(|l| l.get());
     let form = Form::new(&f, "Mix");
     let at = form.choice("Mix at", &["Cursor", "Start marker"], last.at_start_marker as usize);
+    // The offset in seconds or in samples: two fields, one shown at a time.
+    let units = form.choice("Offset in", &["Seconds", "Samples"], last.offset_in_samples as usize);
     let offset =
         form.number_limited("Time where mix will begin, after that point (s)", 0.0, 600.0, (0.0, 86_400.0), last.offset_secs, 0.1, 3);
+    let offset_label = form.last_label();
+    let r = rate as f64;
+    let offset_smp = form.number_limited(
+        "Samples after that point where mix will begin",
+        0.0,
+        600.0 * r,
+        (0.0, 86_400.0 * r),
+        (last.offset_secs * r).round(),
+        1.0,
+        0,
+    );
+    let smp_label = form.last_label();
     let volume = form.number_limited("Clipboard volume (dB)", -60.0, 12.0, (-120.0, 24.0), last.volume_db, 0.5, 1);
     let original =
         form.number_limited("Original audio volume (dB)", -60.0, 12.0, (-120.0, 24.0), last.original_db, 0.5, 1);
@@ -477,12 +495,48 @@ pub fn mix() {
     let stop_btn = Button::builder(&form.dlg).with_label("S&top (F8)").build();
     form.finish_layout(&[preview_btn, stop_btn]);
 
+    // Show the offset field for the chosen units; switching carries the
+    // value across.
+    let show_units = {
+        let (offset, offset_smp) = (offset.clone(), offset_smp.clone());
+        let (offset_label, smp_label) = (offset_label.clone(), smp_label.clone());
+        let dlg = form.dlg;
+        move |samples: bool| {
+            offset.text.show(!samples);
+            offset_smp.text.show(samples);
+            if let Some(l) = &offset_label {
+                l.show(!samples);
+            }
+            if let Some(l) = &smp_label {
+                l.show(samples);
+            }
+            dlg.layout();
+        }
+    };
+    show_units(last.offset_in_samples);
+    {
+        let (offset, offset_smp, show_units) = (offset.clone(), offset_smp.clone(), show_units.clone());
+        let was = std::rc::Rc::new(std::cell::Cell::new(last.offset_in_samples));
+        units.on_selection_changed(move |_| {
+            let now = units.get_selection() == Some(1);
+            if was.replace(now) != now {
+                if now {
+                    offset_smp.set_value((offset.value() * r).round());
+                } else {
+                    offset.set_value(offset_smp.value() / r);
+                }
+                show_units(now);
+            }
+        });
+    }
+
     let read = {
-        let (offset, volume, original) = (offset.clone(), volume.clone(), original.clone());
+        let (offset, offset_smp, volume, original) = (offset.clone(), offset_smp.clone(), volume.clone(), original.clone());
         let (duck_threshold, duck_by) = (duck_threshold.clone(), duck_by.clone());
         move || MixSettings {
             at_start_marker: at.get_selection() == Some(1),
-            offset_secs: offset.value(),
+            offset_in_samples: units.get_selection() == Some(1),
+            offset_secs: if units.get_selection() == Some(1) { offset_smp.value().round() / r } else { offset.value() },
             volume_db: volume.value(),
             original_db: original.value(),
             duck: duck.is_checked(),
@@ -509,18 +563,30 @@ pub fn mix() {
         fastedit_core::MixOptions { at, gain, original_gain, duck, fit_len }
     };
 
+    // What's previewing (the settings it was made from), so changes can
+    // re-render it.
+    let previewing: std::rc::Rc<std::cell::Cell<Option<MixSettings>>> = Default::default();
     let preview = {
-        let read = read.clone();
+        let (read, previewing) = (read.clone(), previewing.clone());
         move || {
+            let m = read();
+            previewing.set(Some(m));
             with(|s| {
                 let (Some(d), Some(clip)) = (s.doc.as_ref(), s.clipboard.as_ref()) else { return };
-                let (_, mixed) = d.mix_result(clip, options(read(), d));
-                let len = mixed.len();
+                let opts = options(m, d);
+                let (range, mixed) = d.mix_result(clip, opts);
+                // A pre-roll of the original before the mix point, so the
+                // clipboard's entry (and the offset) can be heard.
+                let roll = (roll_secs * rate as f64) as usize;
+                let from = range.start.saturating_sub(roll);
+                let mut audio = d.audio().slice(from..range.start);
+                audio.insert(audio.len(), &mixed);
+                let len = audio.len();
                 match s.engine.as_mut() {
                     Some(en) if len > 0 => {
                         en.stop();
                         en.set_processor(None);
-                        en.set_source(std::sync::Arc::new(mixed));
+                        en.set_source(std::sync::Arc::new(audio));
                         en.play(0, 0..len, true);
                     }
                     Some(_) => {}
@@ -529,18 +595,48 @@ pub fn mix() {
             });
         }
     };
-    let stop = || {
-        with(|s| {
-            if let Some(en) = s.engine.as_mut() {
-                en.stop();
+    let stop = {
+        let previewing = previewing.clone();
+        move || {
+            previewing.set(None);
+            with(|s| {
+                if let Some(en) = s.engine.as_mut() {
+                    en.stop();
+                }
+            });
+        }
+    };
+    // While previewing, a change to any setting re-renders the preview once
+    // it has settled for a moment.
+    let timer = Timer::new(&form.dlg);
+    {
+        let (read, previewing, preview) = (read.clone(), previewing.clone(), preview.clone());
+        let changed_at: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>> = Default::default();
+        timer.on_tick(move |_| {
+            let Some(was) = previewing.get() else { return };
+            if read() == was {
+                changed_at.set(None);
+                return;
+            }
+            match changed_at.get() {
+                None => changed_at.set(Some(std::time::Instant::now())),
+                Some(t) if t.elapsed() >= std::time::Duration::from_millis(300) => {
+                    changed_at.set(None);
+                    preview();
+                }
+                Some(_) => {}
             }
         });
-    };
+    }
+    timer.start(50, false);
     {
         let p = preview.clone();
         preview_btn.on_click(move |_| p());
     }
-    stop_btn.on_click(move |_| stop());
+    {
+        let stop = stop.clone();
+        stop_btn.on_click(move |_| stop());
+    }
     {
         let p = preview.clone();
         form.dlg.on_char_hook(move |e: WindowEventData| {
@@ -566,6 +662,7 @@ pub fn mix() {
 
     at.set_focus();
     let ok = form.show();
+    timer.stop();
     let m = read();
     // The preview swapped the engine's source; give it the sound back.
     with(|s| {
@@ -587,6 +684,269 @@ pub fn mix() {
         let len = s.doc.as_ref().unwrap().selection().len();
         let msg = format!("Mixed {}", s.fmt(len));
         s.edited(&msg);
+    });
+}
+
+/// The Crossfade dialog's settings, remembered between uses.
+#[derive(Clone, Copy, PartialEq)]
+struct CrossfadeSettings {
+    secs: f64,
+    clip_after: bool,
+    curve: usize,
+}
+
+thread_local! {
+    static LAST_XFADE: std::cell::Cell<CrossfadeSettings> =
+        const { std::cell::Cell::new(CrossfadeSettings { secs: 3.0, clip_after: true, curve: 2 }) };
+}
+
+const XFADE_CURVES: [(fastedit_core::FadeCurve, &str); 4] = [
+    (fastedit_core::FadeCurve::None, "None (already faded)"),
+    (fastedit_core::FadeCurve::Linear, "Linear"),
+    (fastedit_core::FadeCurve::EqualPower, "Equal power"),
+    (fastedit_core::FadeCurve::Logarithmic, "Logarithmic"),
+];
+
+/// Edit > Crossfade (GoldWave's): overlap the selection (or the whole sound)
+/// with the clipboard, one fading out while the other fades in. F4 previews
+/// the overlap with a little either side, looping, and follows changes.
+pub fn crossfade() {
+    let Some(Some((f, rate, roll_secs))) = with(|s| {
+        if !s.need_doc() {
+            return None;
+        }
+        if s.clipboard.is_none() {
+            s.say("Clipboard is empty");
+            return None;
+        }
+        s.stop_for_edit();
+        Some((s.frame, s.rate(), s.settings.roll_secs))
+    }) else {
+        return;
+    };
+    let last = LAST_XFADE.with(|l| l.get());
+    let form = Form::new(&f, "Crossfade");
+    let secs = form.number_limited("Duration (s)", 0.1, 30.0, (0.0, 3600.0), last.secs, 0.5, 2);
+    let place = form.choice(
+        "Clipboard position",
+        &[
+            "End of selection (the selection fades out, the clipboard fades in)",
+            "Beginning of selection (the clipboard fades out, the selection fades in)",
+        ],
+        (!last.clip_after) as usize,
+    );
+    let names: Vec<&str> = XFADE_CURVES.iter().map(|c| c.1).collect();
+    let curve = form.choice("Fade curve", &names, last.curve.min(XFADE_CURVES.len() - 1));
+    let preview_btn = Button::builder(&form.dlg).with_label("&Preview (F4)").build();
+    let stop_btn = Button::builder(&form.dlg).with_label("S&top (F8)").build();
+    form.finish_layout(&[preview_btn, stop_btn]);
+
+    let read = {
+        let secs = secs.clone();
+        move || CrossfadeSettings {
+            secs: secs.value(),
+            clip_after: place.get_selection() != Some(1),
+            curve: curve.get_selection().unwrap_or(0) as usize,
+        }
+    };
+    let options = move |c: CrossfadeSettings| fastedit_core::CrossfadeOptions {
+        frames: (c.secs.max(0.0) * rate as f64).round() as usize,
+        clip_after: c.clip_after,
+        curve: XFADE_CURVES[c.curve.min(XFADE_CURVES.len() - 1)].0,
+    };
+    let previewing: std::rc::Rc<std::cell::Cell<Option<CrossfadeSettings>>> = Default::default();
+    let preview = {
+        let (read, previewing) = (read.clone(), previewing.clone());
+        move || {
+            let c = read();
+            previewing.set(Some(c));
+            with(|s| {
+                let (Some(d), Some(clip)) = (s.doc.as_ref(), s.clipboard.as_ref()) else { return };
+                let (_, out, overlap) = d.crossfade_result(clip, options(c));
+                // The overlap with a pre-roll before and after it.
+                let roll = (roll_secs * rate as f64) as usize;
+                let from = overlap.start.saturating_sub(roll);
+                let to = (overlap.end + roll).min(out.len());
+                let part = out.slice(from..to);
+                let len = part.len();
+                match s.engine.as_mut() {
+                    Some(en) if len > 0 => {
+                        en.stop();
+                        en.set_processor(None);
+                        en.set_source(std::sync::Arc::new(part));
+                        en.play(0, 0..len, true);
+                    }
+                    Some(_) => {}
+                    None => s.say("No audio output device"),
+                }
+            });
+        }
+    };
+    let stop = {
+        let previewing = previewing.clone();
+        move || {
+            previewing.set(None);
+            with(|s| {
+                if let Some(en) = s.engine.as_mut() {
+                    en.stop();
+                }
+            });
+        }
+    };
+    let timer = Timer::new(&form.dlg);
+    {
+        let (read, previewing, preview) = (read.clone(), previewing.clone(), preview.clone());
+        let changed_at: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>> = Default::default();
+        timer.on_tick(move |_| {
+            let Some(was) = previewing.get() else { return };
+            if read() == was {
+                changed_at.set(None);
+                return;
+            }
+            match changed_at.get() {
+                None => changed_at.set(Some(std::time::Instant::now())),
+                Some(t) if t.elapsed() >= std::time::Duration::from_millis(300) => {
+                    changed_at.set(None);
+                    preview();
+                }
+                Some(_) => {}
+            }
+        });
+    }
+    timer.start(50, false);
+    {
+        let p = preview.clone();
+        preview_btn.on_click(move |_| p());
+    }
+    {
+        let stop = stop.clone();
+        stop_btn.on_click(move |_| stop());
+    }
+    {
+        let (p, stop) = (preview.clone(), stop.clone());
+        form.dlg.on_char_hook(move |e: WindowEventData| {
+            let mut handled = false;
+            if let WindowEventData::Keyboard(k) = &e
+                && !k.control_down()
+                && !k.alt_down()
+            {
+                match k.get_key_code().unwrap_or(0) {
+                    WXK_F4 => {
+                        p();
+                        handled = true;
+                    }
+                    WXK_F8 => {
+                        stop();
+                        handled = true;
+                    }
+                    _ => {}
+                }
+            }
+            e.skip(!handled);
+        });
+    }
+    secs.set_focus();
+    let ok = form.show();
+    timer.stop();
+    let c = read();
+    with(|s| {
+        if let Some(en) = s.engine.as_mut() {
+            en.stop();
+        }
+        s.sync_engine();
+    });
+    if !ok {
+        with(|s| s.say("Cancelled"));
+        return;
+    }
+    LAST_XFADE.with(|l| l.set(c));
+    with(|s| {
+        let Some(clip) = s.clipboard.clone() else { return };
+        s.doc.as_mut().unwrap().crossfade(&clip, options(c));
+        let len = s.doc.as_ref().unwrap().selection().len();
+        let msg = format!("Crossfaded, {}", s.fmt(len));
+        s.edited(&msg);
+    });
+}
+
+/// Common sample rates for Resample.
+const RATES: [u32; 11] = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000];
+
+/// Effects > Time and Pitch > Resample (GoldWave's): convert the whole
+/// sound to another sample rate; pitch and duration stay the same.
+pub fn resample() {
+    let Some(Some((f, rate, audio))) = with(|s| {
+        if !s.need_doc() {
+            return None;
+        }
+        s.stop_for_edit();
+        Some((s.frame, s.rate(), s.doc.as_ref().unwrap().audio().clone()))
+    }) else {
+        return;
+    };
+    let names: Vec<String> = RATES.iter().map(|r| r.to_string()).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let form = Form::new(&f, "Resample");
+    let current = RATES.iter().position(|r| *r == rate).unwrap_or(5);
+    let choice = form.choice(&format!("New sample rate in hertz (now {rate})"), &refs, current);
+    form.finish_layout(&[]);
+    choice.set_focus();
+    if !form.show() {
+        with(|s| s.say("Cancelled"));
+        return;
+    }
+    let new = RATES[choice.get_selection().unwrap_or(current as u32) as usize];
+    if new == rate {
+        with(|s| s.say(&format!("Already {rate} hertz")));
+        return;
+    }
+    let result = crate::progress::run("Resampling", move |p| fastedit_dsp::resample_to(&audio, new, p));
+    with(|s| match result {
+        Ok(a) => {
+            s.doc.as_mut().unwrap().resampled(a);
+            s.edited(&format!("Resampled to {new} hertz"));
+        }
+        Err(_) => s.say("Resample cancelled; nothing was changed"),
+    });
+}
+
+/// Effects > Time and Pitch > Playback Rate (GoldWave's): play the whole
+/// sound at another sample rate without recalculating it, so it gets faster
+/// and higher (or slower and lower), like a record played at the wrong speed.
+pub fn playback_rate() {
+    let Some(Some((f, rate))) = with(|s| {
+        if !s.need_doc() {
+            return None;
+        }
+        s.stop_for_edit();
+        Some((s.frame, s.rate()))
+    }) else {
+        return;
+    };
+    let form = Form::new(&f, "Playback Rate");
+    let field = form.number_limited(
+        &format!("Playback rate in hertz (now {rate})"),
+        4000.0,
+        192_000.0,
+        (1000.0, 768_000.0),
+        rate as f64,
+        100.0,
+        0,
+    );
+    form.finish_layout(&[]);
+    field.set_focus();
+    if !form.show() {
+        with(|s| s.say("Cancelled"));
+        return;
+    }
+    let new = field.value().round() as u32;
+    with(|s| {
+        if s.doc.as_mut().unwrap().set_playback_rate(new) {
+            let pct = new as f64 / rate as f64 * 100.0;
+            s.edited(&format!("Playback rate {new} hertz, {pct:.0} percent speed"));
+        } else {
+            s.say(&format!("Already {rate} hertz"));
+        }
     });
 }
 

@@ -15,6 +15,7 @@ pub fn registry() -> &'static [&'static dyn Effect] {
         &ChangeVolume,
         &FadeIn,
         &FadeOut,
+        &ShapeVolume,
         &Maximize,
         &Silence,
         &fp::AutoGain,
@@ -228,6 +229,141 @@ impl Effect for FadeOut {
         let mut f = FadeProc { fade_in: false, level: 0.0, curve: 0, len: ctx.range_len };
         f.set_params(p);
         Box::new(f)
+    }
+}
+
+/// GoldWave's Shape Volume, without the drawn shape: the volume moves from
+/// a start level to a middle level (which can hold steady for part of the
+/// selection) and on to an end level, along a fade curve. Covers fades,
+/// swells, and dipping music under a voice-over.
+pub struct ShapeVolume;
+static SHAPE_PARAMS: [ParamSpec; 6] = [
+    ParamSpec::number("start", "Volume at the start", "%", 0.0, 200.0, 100.0, 5.0, 0).limits(0.0, 400.0),
+    ParamSpec::number("middle", "Volume in the middle", "%", 0.0, 200.0, 100.0, 5.0, 0).limits(0.0, 400.0),
+    ParamSpec::number("end", "Volume at the end", "%", 0.0, 200.0, 100.0, 5.0, 0).limits(0.0, 400.0),
+    ParamSpec::number("mid_at", "Middle, through the selection", "%", 0.0, 100.0, 50.0, 5.0, 0),
+    ParamSpec::number("hold", "Middle volume holds for", "% of the selection", 0.0, 100.0, 0.0, 5.0, 0),
+    ParamSpec::choice("curve", "Curve", FADE_CURVES, 0),
+];
+//                       start  middle  end  mid at  hold  curve
+static SHAPE_PRESETS: [crate::Preset; 6] = [
+    crate::Preset { name: "Fade for voice-over", values: &[100.0, 30.0, 100.0, 50.0, 80.0, 2.0] },
+    crate::Preset { name: "Swell", values: &[30.0, 100.0, 30.0, 50.0, 0.0, 1.0] },
+    crate::Preset { name: "Dip in the middle", values: &[100.0, 20.0, 100.0, 50.0, 0.0, 2.0] },
+    crate::Preset { name: "Fade in and out", values: &[0.0, 100.0, 0.0, 50.0, 80.0, 1.0] },
+    crate::Preset { name: "Fade in", values: &[0.0, 100.0, 100.0, 100.0, 0.0, 1.0] },
+    crate::Preset { name: "Fade out", values: &[100.0, 100.0, 0.0, 0.0, 0.0, 1.0] },
+];
+
+/// The Shape Volume gain at `t` (0 to 1 through the selection), from
+/// clamped values.
+fn shape_gain(p: &[f32], t: f32) -> f32 {
+    let (start, mid, end) = (p[0] / 100.0, p[1] / 100.0, p[2] / 100.0);
+    let at = (p[3] / 100.0).clamp(0.0, 1.0);
+    let hold = (p[4] / 100.0).clamp(0.0, 1.0);
+    let a = (at - hold / 2.0).max(0.0);
+    let b = (at + hold / 2.0).min(1.0);
+    let curve = p[5].round().max(0.0) as usize;
+    let t = t.clamp(0.0, 1.0);
+    if t < a {
+        fade_shape(curve, t / a, start, mid)
+    } else if t <= b {
+        mid
+    } else if b < 1.0 {
+        fade_shape(curve, (t - b) / (1.0 - b), mid, end)
+    } else {
+        end
+    }
+}
+
+struct ShapeProc {
+    p: [f32; 6],
+    len: u64,
+    rate: f32,
+    /// About 2 ms of smoothing: enough to stop clicks when a setting changes
+    /// during preview, short enough that a fade still reaches silence.
+    g: Smooth,
+}
+
+impl ShapeProc {
+    fn smoother(&self) -> Smooth {
+        // Smooth's time constant is 10 ms of `rate`; a fifth of it is 2 ms.
+        Smooth::new(shape_gain(&self.p, 0.0), self.rate / 5.0)
+    }
+}
+impl Processor for ShapeProc {
+    fn set_params(&mut self, p: &[f32]) {
+        for (d, (s, spec)) in self.p.iter_mut().zip(p.iter().zip(SHAPE_PARAMS.iter())) {
+            *d = spec.clamp(*s);
+        }
+    }
+    fn reset(&mut self) {
+        self.g = self.smoother();
+    }
+    fn process(&mut self, pos: u64, bufs: &mut [&mut [f32]]) {
+        let n = bufs.first().map_or(0, |b| b.len());
+        let len = self.len.max(1) as f32;
+        for i in 0..n {
+            // Smoothed, so a setting changed during preview doesn't click.
+            self.g.set(shape_gain(&self.p, (pos + i as u64) as f32 / len));
+            let g = self.g.next();
+            for b in bufs.iter_mut() {
+                b[i] *= g;
+            }
+        }
+    }
+}
+
+impl Effect for ShapeVolume {
+    effect_meta!(ShapeVolume, "shape_volume", "S&hape Volume...", Volume);
+    fn params(&self) -> &'static [ParamSpec] {
+        &SHAPE_PARAMS
+    }
+    fn presets(&self) -> &'static [crate::Preset] {
+        &SHAPE_PRESETS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let mut s = ShapeProc {
+            p: [100.0, 100.0, 100.0, 50.0, 0.0, 0.0],
+            len: ctx.range_len,
+            rate: ctx.rate,
+            g: Smooth::new(1.0, ctx.rate),
+        };
+        s.set_params(p);
+        s.g = s.smoother();
+        Box::new(s)
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    #[test]
+    fn voice_over_trough_dips_and_comes_back() {
+        // 100% → 30%, held for the middle 80%, → 100%, straight lines.
+        let p = [100.0, 30.0, 100.0, 50.0, 80.0, 0.0];
+        assert!((shape_gain(&p, 0.0) - 1.0).abs() < 1e-6);
+        assert!((shape_gain(&p, 0.05) - 0.65).abs() < 1e-3, "halfway down the first 10%");
+        assert!((shape_gain(&p, 0.5) - 0.3).abs() < 1e-6);
+        assert!((shape_gain(&p, 0.89) - 0.3).abs() < 1e-6, "held");
+        assert!((shape_gain(&p, 1.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fade_in_preset_reaches_full_volume_and_processing_follows_it() {
+        let p = [0.0, 100.0, 100.0, 100.0, 0.0, 0.0];
+        assert_eq!(shape_gain(&p, 0.0), 0.0);
+        assert!((shape_gain(&p, 0.5) - 0.5).abs() < 1e-6);
+        let ctx = Ctx { rate: 1000.0, channels: 1, range_len: 1000, peak: vec![1.0] };
+        let mut proc = ShapeVolume.create(&ctx, &p);
+        proc.reset();
+        let mut buf = vec![1.0f32; 1000];
+        proc.process(0, &mut [&mut buf[..]]);
+        assert!(buf[0] < 0.01, "{}", buf[0]);
+        assert!((buf[500] - 0.5).abs() < 0.02, "{}", buf[500]);
+        assert!(buf[999] > 0.98, "{}", buf[999]);
+        assert!(buf.iter().all(|x| x.is_finite()));
     }
 }
 

@@ -20,6 +20,7 @@ pub use effects::registry;
 pub use fastedit_core::{Cancelled, Progress};
 pub use generators::{generate, generate_with, generators};
 pub use render::{Rendered, apply, apply_with, prepare_ctx};
+pub use timepitch::resample_to;
 
 /// What kind of control a parameter gets in its dialog.
 #[derive(Debug, Clone, Copy)]

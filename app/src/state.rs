@@ -261,6 +261,7 @@ fn build_menus() -> MenuBar {
         .append_item(ids::PASTE, &l(ids::PASTE, "&Paste"), "Insert the clipboard at the cursor")
         .append_item(ids::PASTE_NEW, &l(ids::PASTE_NEW, "Paste as Ne&w Sound"), "Make a new sound from the clipboard")
         .append_item(ids::MIX_PASTE, &l(ids::MIX_PASTE, "&Mix..."), "Mix the clipboard into the sound: position, volume, invert, fit to selection")
+        .append_item(ids::CROSSFADE, &l(ids::CROSSFADE, "Crossfad&e..."), "Fade the selection out and the clipboard in (or the other way round)")
         .append_item(ids::DELETE, &l(ids::DELETE, "&Delete"), "Delete the selection")
         .append_item(ids::TRIM, &l(ids::TRIM, "T&rim to Selection"), "Keep only the selection")
         .append_item(
