@@ -73,8 +73,20 @@ pub fn show() {
     labelled(&dlg, &root, "Commands");
     let items: Vec<String> = cmds.iter().map(|c| item_text(c, &map.borrow())).collect();
     let refs: Vec<&str> = items.iter().map(String::as_str).collect();
-    let list = ListBox::builder(&dlg).with_size(Size::new(520, 300)).build();
+    // Sorted (by category, then name), so list positions aren't command
+    // positions: commands are found by the text shown for them.
+    let list = ListBox::builder(&dlg).with_size(Size::new(520, 300)).with_style(ListBoxStyle::Sort).build();
     list.set_items(&refs);
+    // The text currently shown for each command, in `cmds` order.
+    let shown: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(items.clone()));
+    let selected_cmd = {
+        let (cmds, shown) = (cmds.clone(), shown.clone());
+        move || -> Option<Command> {
+            let text = list.get_string_selection()?;
+            let i = shown.borrow().iter().position(|t| *t == text)?;
+            cmds.get(i).cloned()
+        }
+    };
     list.set_accessibility_label("Commands");
     root.add(&list, 1, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right, 8);
 
@@ -115,17 +127,23 @@ pub fn show() {
 
     // Refill the command texts and the selected command's shortcut list.
     let refresh = {
-        let (cmds, map) = (cmds.clone(), map.clone());
+        let (cmds, map, shown, selected_cmd) = (cmds.clone(), map.clone(), shown.clone(), selected_cmd.clone());
         move || {
             let m = map.borrow();
             for (i, c) in cmds.iter().enumerate() {
                 let t = item_text(c, &m);
-                if list.get_string(i as u32).as_deref() != Some(t.as_str()) {
-                    list.set_string(i as u32, &t);
+                let old = shown.borrow()[i].clone();
+                if old == t {
+                    continue;
                 }
+                // The name leads the text, so the item keeps its place.
+                if let Some(pos) = (0..list.get_count()).find(|&p| list.get_string(p).as_deref() == Some(old.as_str())) {
+                    list.set_string(pos, &t);
+                }
+                shown.borrow_mut()[i] = t;
             }
             keys.clear();
-            if let Some(c) = list.get_selection().and_then(|i| cmds.get(i as usize)) {
+            if let Some(c) = selected_cmd() {
                 for k in m.keys(&c.id) {
                     keys.append(&k.display());
                 }
@@ -140,9 +158,9 @@ pub fn show() {
         list.on_selection_changed(move |_| r());
     }
     {
-        let (cmds, map, r) = (cmds.clone(), map.clone(), refresh.clone());
+        let (cmds, map, r, selected_cmd) = (cmds.clone(), map.clone(), refresh.clone(), selected_cmd.clone());
         add.on_click(move |_| {
-            let Some(c) = list.get_selection().and_then(|i| cmds.get(i as usize)) else {
+            let Some(c) = selected_cmd() else {
                 with(|s| s.say("Choose a command first"));
                 return;
             };
@@ -166,9 +184,9 @@ pub fn show() {
         });
     }
     {
-        let (cmds, map, r) = (cmds.clone(), map.clone(), refresh.clone());
+        let (map, r, selected_cmd) = (map.clone(), refresh.clone(), selected_cmd.clone());
         remove.on_click(move |_| {
-            let Some(c) = list.get_selection().and_then(|i| cmds.get(i as usize)) else { return };
+            let Some(c) = selected_cmd() else { return };
             let ks = map.borrow().keys(&c.id).to_vec();
             let Some(k) = keys.get_selection().and_then(|i| ks.get(i as usize).copied()).or(ks.first().copied()) else {
                 with(|s| s.say(&format!("{} has no shortcut", c.name)));
