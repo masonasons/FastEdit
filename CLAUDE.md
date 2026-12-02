@@ -167,7 +167,15 @@ checked).
   Presets list is a sorted list box (multi-letter type-ahead, like the
   shortcuts list) placed after the settings, with Add / Remove right after
   it; entries are matched by text, not position ("(yours)" if a name
-  clashes with a built-in). Focus opens on the first setting.
+  clashes with a built-in). Focus opens on the first setting. Settings >
+  Behavior "Put the Presets list first in effect dialogs" (off by
+  default) moves the list and its buttons before the settings and focuses
+  it.
+- Settings > Behavior holds: stop moves the cursor, stop resets varispeed
+  (off by default), Space/Enter mode, unselected channels during playback,
+  seek audio and its options, presets first.
+- Sound Forge extend-selection keys while playing extend exactly as when
+  stopped and don't retarget playback (`extend_by` clears `play_sel`).
 - Last-used values persist in `<config>/effects.ini` (`effect.param =
   value`). Settings > Editing "Effects open with the settings you last used"
   (on by default; off = defaults). Reopen Last Effect always uses the last
@@ -187,6 +195,15 @@ checked).
   Signalsmith Default/Cheaper/Custom (block, interval), and for Pitch
   preserve formants, formant shift and tonality limit. Defaults are
   bit-identical to the original output (tested by stored hashes).
+- Sliding Stretch (`timepitch.rs` `SlidingStretch`, Audacity's): tempo
+  change % and pitch shift (semitones) each glide from an initial to a
+  final value across the selection, plus preserve formants. Signalsmith
+  Stretch with speed and transpose set every 1024-frame block
+  (`signalsmith::stretch_sliding` / `sliding_plan`). Lives with Pitch and
+  Time in the Effects menu's "Time and Pitch" submenu (T): no top-level
+  letter was free for it.
+- Applying an effect (any `replace_range`) leaves the cursor at the start
+  of the processed part.
 - Doppler (`doppler.rs`, Effect menu D): an accessible replacement for
   GoldWave's drawn pitch curve (FastPlay has none). Offline. "Passing by"
   models a source on a straight line (speed km/h, closest distance, when
@@ -251,6 +268,9 @@ checked).
 
 ## Keyboard model (main window)
 
+- The Keyboard Shortcuts dialog is a tree: a collapsed branch per category,
+  commands as leaves ("Name: keys"), both sorted; each leaf carries its
+  command index as item data (`get_custom_data_direct`).
 - **Every shortcut is editable** (Options > Keyboard Shortcuts, `keymap.rs` +
   `keymap_dialog.rs`), saved to `keys.ini` beside `settings.ini`. Commands
   have stable ids (`save`, `play1`, `scan_back`, `effect:<id>`,

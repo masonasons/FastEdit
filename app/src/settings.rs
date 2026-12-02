@@ -152,6 +152,10 @@ pub struct Settings {
     pub seek_audio_ms: u32,
     /// Effect dialogs open with the settings last used (off: defaults).
     pub remember_effect_settings: bool,
+    /// Effect dialogs put the Presets list (and Add / Remove) first.
+    pub presets_first: bool,
+    /// Stopping (or reaching the end) puts varispeed back to normal.
+    pub reset_speed_on_stop: bool,
 }
 
 /// What moving while stopped lets you hear (when `seek_audio` is on).
@@ -217,6 +221,8 @@ impl Default for Settings {
             seek_audio_mode: SeekAudio::Snippet,
             seek_audio_ms: 150,
             remember_effect_settings: true,
+            presets_first: false,
+            reset_speed_on_stop: false,
         }
     }
 }
@@ -291,6 +297,8 @@ impl Settings {
                 "seek_audio" => s.seek_audio = v == "true",
                 "seek_audio_markers" => s.seek_audio_markers = v == "true",
                 "remember_effect_settings" => s.remember_effect_settings = v == "true",
+                "presets_first" => s.presets_first = v == "true",
+                "reset_speed_on_stop" => s.reset_speed_on_stop = v == "true",
                 "seek_audio_mode" => {
                     s.seek_audio_mode = SeekAudio::ALL.into_iter().find(|m| m.key() == v).unwrap_or_default();
                 }
@@ -315,7 +323,7 @@ impl Settings {
              undo_limit = {}\nsave_format = {wf}\ndefault_zoom = {}\n\
              check_updates = {}\nupdate_channel = {}\n\
              channel_playback = {}\nseek_audio = {}\nseek_audio_markers = {}\nseek_audio_mode = {}\nseek_audio_ms = {}\n\
-             remember_effect_settings = {}\n",
+             remember_effect_settings = {}\npresets_first = {}\nreset_speed_on_stop = {}\n",
             self.play[0].key(),
             self.play[1].key(),
             self.play[2].key(),
@@ -343,6 +351,8 @@ impl Settings {
             self.seek_audio_mode.key(),
             self.seek_audio_ms,
             self.remember_effect_settings,
+            self.presets_first,
+            self.reset_speed_on_stop,
         );
         std::fs::write(path, text)
     }
@@ -431,7 +441,12 @@ pub fn show() {
         SCAN_SPEEDS.iter().position(|s| *s == cur.scan_speed).unwrap_or(1),
     );
     let roll = p.number("Pre-roll and post-roll length (seconds)", 0.1, 30.0, cur.roll_secs, 0.5, 1);
+    p.finish();
+
+    // --- Behavior
+    let p = Page::new(&book, "Behavior");
     let stop_moves = p.checkbox("Stopping moves the cursor to the playback position", cur.stop_moves_cursor);
+    let reset_speed = p.checkbox("Stopping playback resets the varispeed to normal", cur.reset_speed_on_stop);
     let space_mode = p.choice(
         "Space and Enter keys",
         &[
@@ -464,6 +479,7 @@ pub fn show() {
         10.0,
         0,
     );
+    let presets_first = p.checkbox("Put the Presets list first in effect dialogs", cur.presets_first);
     p.finish();
 
     // --- Audio device
@@ -596,6 +612,8 @@ pub fn show() {
             seek_audio_mode: SeekAudio::ALL[sel(&seek_mode)],
             seek_audio_ms: (seek_ms.value().round() as u32).clamp(SEEK_MS.0, SEEK_MS.1),
             remember_effect_settings: remember_fx.is_checked(),
+            presets_first: presets_first.is_checked(),
+            reset_speed_on_stop: reset_speed.is_checked(),
         };
         dlg.destroy();
         with(|s| s.apply_settings(new));
@@ -617,6 +635,8 @@ mod tests {
     #[test]
     fn marker_seek_audio_is_off_by_default() {
         assert!(!Settings::default().seek_audio_markers);
+        assert!(!Settings::default().presets_first, "presets come last unless asked");
+        assert!(!Settings::default().reset_speed_on_stop);
     }
 
     #[test]

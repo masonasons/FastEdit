@@ -338,7 +338,9 @@ impl Document {
         self.checkpoint(label);
         self.splice(range.clone(), with);
         self.sel = Selection { start: range.start, end: range.start + with.len() };
-        self.cursor = self.cursor.min(self.len());
+        // The cursor goes to the start of what was processed, so playing
+        // from the cursor hears the result.
+        self.cursor = range.start.min(self.len());
     }
 
     /// Replace `range` with `with` (which has this sound's channel count) in
@@ -1020,6 +1022,19 @@ mod tests {
         assert!(m.sample(0, 540) < 0.2, "{}", m.sample(0, 540));
         // Back up long after the clipboard stops.
         assert!((m.sample(0, 2900) - 0.5).abs() < 0.01, "{}", m.sample(0, 2900));
+    }
+
+    #[test]
+    fn applying_to_a_selection_puts_the_cursor_at_its_start() {
+        let mut d = counting_stereo(100);
+        d.set_cursor(90);
+        d.set_selection(20, 40);
+        // An effect that makes it longer: the selection follows the result
+        // and the cursor goes to its start.
+        let fx = Audio::from_planar(1000, vec![vec![0.0; 30], vec![0.0; 30]]);
+        d.replace_range("Effect", 20..40, &fx);
+        assert_eq!(d.selection().range(), 20..50);
+        assert_eq!(d.cursor(), 20);
     }
 
     #[test]

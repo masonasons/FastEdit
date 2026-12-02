@@ -310,6 +310,32 @@ fn show(
         .unwrap_or_else(|| effect.defaults());
 
     let form = Form::new(&frame, &effect.plain_name());
+    // The Presets list, with Add and Remove right after it: Custom, the
+    // built-in ones and yours, sorted (type to jump). Picking one fills in
+    // the settings. Entries are found by their text, since sorting moves
+    // them. It comes after the settings unless Settings put it first.
+    let presets_first = with(|s| s.settings.presets_first).unwrap_or(false);
+    let entries: Rc<RefCell<Vec<(String, PresetEntry)>>> = Rc::new(RefCell::new(preset_entries(effect)));
+    let make_presets = || {
+        let list = (!specs.is_empty()).then(|| {
+            let e = entries.borrow();
+            let names: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+            let list = form.sorted_list("Presets", &names);
+            let current = e
+                .iter()
+                .find(|(_, x)| entry_values(effect, x).is_some_and(|v| same_values(&v, &initial)))
+                .map_or("Custom", |(n, _)| n.as_str());
+            select_text(list, current);
+            list
+        });
+        let add = list.map(|_| Button::builder(&form.dlg).with_label("A&dd Preset...").build());
+        let remove = list.map(|_| Button::builder(&form.dlg).with_label("Remo&ve Preset").build());
+        if let (Some(a), Some(r)) = (add, remove) {
+            form.button_row(&[a, r]);
+        }
+        (list, add, remove)
+    };
+    let early_presets = presets_first.then(make_presets);
     let mut labels: Vec<Option<StaticText>> = Vec::new();
     let controls: Vec<Control> = specs
         .iter()
@@ -346,27 +372,7 @@ fn show(
         _ => None,
     };
 
-    // Presets after the settings, with Add and Remove right after the list:
-    // Custom, the built-in ones and yours, sorted (type to jump). Picking one
-    // fills in the settings. Entries are found by their text, since sorting
-    // moves them.
-    let entries: Rc<RefCell<Vec<(String, PresetEntry)>>> = Rc::new(RefCell::new(preset_entries(effect)));
-    let preset_choice = (!specs.is_empty()).then(|| {
-        let e = entries.borrow();
-        let names: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
-        let list = form.sorted_list("Presets", &names);
-        let current = e
-            .iter()
-            .find(|(_, x)| entry_values(effect, x).is_some_and(|v| same_values(&v, &initial)))
-            .map_or("Custom", |(n, _)| n.as_str());
-        select_text(list, current);
-        list
-    });
-    let add_btn = preset_choice.map(|_| Button::builder(&form.dlg).with_label("A&dd Preset...").build());
-    let remove_btn = preset_choice.map(|_| Button::builder(&form.dlg).with_label("Remo&ve Preset").build());
-    if let (Some(a), Some(r)) = (add_btn, remove_btn) {
-        form.button_row(&[a, r]);
-    }
+    let (preset_choice, add_btn, remove_btn) = early_presets.unwrap_or_else(make_presets);
 
     let previewable = true;
     let preview_btn = Button::builder(&form.dlg).with_label("&Preview (F4)").build();
@@ -717,9 +723,12 @@ fn show(
     }
     timer.start(30, false);
 
-    // Focus starts on the first setting; the presets come later in Tab order.
-    if let Some(first) = controls.first() {
-        first.focus();
+    // Focus starts on whatever comes first: the Presets list if Settings
+    // put it first, otherwise the first setting.
+    match (presets_first, preset_choice, controls.first()) {
+        (true, Some(list), _) => list.set_focus(),
+        (_, _, Some(first)) => first.focus(),
+        _ => {}
     }
     let ok = form.show();
     timer.stop();

@@ -30,7 +30,7 @@
 use std::sync::OnceLock;
 
 use crate::effects::NoOp;
-use crate::{Cancelled, Category, Ctx, Effect, ParamSpec, Processor, Progress, Render};
+use crate::{Cancelled, Category, Ctx, Effect, ParamSpec, Preset, Processor, Progress, Render};
 
 const MODE_RATE: usize = 0;
 const MODE_WINDOWED: usize = 1;
@@ -1003,6 +1003,197 @@ mod signalsmith {
         }
         Ok(out)
     }
+
+    /// Output frames each input block makes when `speed_at(f)` (f = how far
+    /// through the input, 0 to 1) sets the speed block by block. The same
+    /// sums [`stretch_sliding`] uses, so lengths agree exactly.
+    pub fn sliding_plan(n: usize, start: usize, speed_at: &dyn Fn(f64) -> f64) -> Vec<(usize, usize, f64)> {
+        let mut plan = Vec::new();
+        let (mut pos, mut fraction) = (start, 0.0f64);
+        while pos < n {
+            let k = BLOCK.min(n - pos);
+            let f = (pos as f64 + k as f64 / 2.0) / n as f64;
+            let speed = speed_at(f);
+            fraction += k as f64 / speed;
+            let whole = fraction.floor();
+            fraction -= whole;
+            plan.push((k, whole as usize, speed));
+            pos += k;
+        }
+        plan
+    }
+
+    /// Like [`stretch`], but speed and transposition glide: `speed_at(f)`
+    /// and `transpose_at(f)` give them `f` of the way through the input,
+    /// set afresh every block (about 23 ms at 44.1 kHz). Returns the output
+    /// (its length follows from the speeds) and checks `progress`.
+    pub fn stretch_sliding(
+        input: &[Vec<f32>],
+        speed_at: &dyn Fn(f64) -> f64,
+        transpose_at: &dyn Fn(f64) -> f64,
+        rate: f32,
+        preserve_formants: bool,
+        progress: &super::Progress,
+    ) -> Result<Vec<Vec<f32>>, Fail> {
+        let channels = input.len();
+        let n = input[0].len();
+        // SAFETY: plain values in; null on failure.
+        let raw = unsafe { fe_ss_create(channels as c_int, rate, 0, 0, 0) };
+        if raw.is_null() {
+            return Err(Fail::Engine);
+        }
+        let s = Stretcher(raw);
+        if preserve_formants {
+            // SAFETY: valid stretcher.
+            ok(unsafe { fe_ss_set_formants(s.0, 0.0, 1) })?;
+        }
+        // SAFETY: valid stretcher.
+        ok(unsafe { fe_ss_set_transpose(s.0, transpose_at(0.0) as f32, 0.0) })?;
+        let first = speed_at(0.0) as f32;
+        // SAFETY: valid stretcher.
+        let seek = unsafe { fe_ss_output_seek_length(s.0, first) }.max(1) as usize;
+        let got = seek.min(n);
+        let pre: Vec<Vec<f32>> = input
+            .iter()
+            .map(|c| {
+                let mut v = Vec::with_capacity(seek);
+                v.extend_from_slice(&c[..got]);
+                v.resize(seek, 0.0);
+                v
+            })
+            .collect();
+        let pre_ptrs: Vec<*const f32> = pre.iter().map(|v| v.as_ptr()).collect();
+        // SAFETY: one pointer per channel, each to `seek` frames.
+        ok(unsafe { fe_ss_output_seek(s.0, pre_ptrs.as_ptr(), seek as c_int) })?;
+        drop(pre_ptrs);
+        drop(pre);
+
+        // The pre-roll's input counts as played at the first speed.
+        let lead = (got as f64 / speed_at(0.0)).round() as usize;
+        let plan = sliding_plan(n, got, speed_at);
+        let out_len = (lead + plan.iter().map(|p| p.1).sum::<usize>()).max(1);
+        progress.set_total(out_len as u64);
+        let mut out: Vec<Vec<f32>> = vec![vec![0.0; out_len]; channels];
+        let (mut pos, mut produced) = (got, 0usize);
+        for (k, o, _) in plan {
+            progress.check()?;
+            let f = (pos as f64 + k as f64 / 2.0) / n as f64;
+            // SAFETY: valid stretcher.
+            ok(unsafe { fe_ss_set_transpose(s.0, transpose_at(f) as f32, 0.0) })?;
+            let o = o.min(out_len - produced);
+            let in_ptrs: Vec<*const f32> = input.iter().map(|c| c[pos..].as_ptr()).collect();
+            let out_ptrs: Vec<*mut f32> = out.iter_mut().map(|c| c[produced..].as_mut_ptr()).collect();
+            // SAFETY: `k` frames readable from each input pointer and `o`
+            // writable at each output pointer.
+            ok(unsafe { fe_ss_process(s.0, in_ptrs.as_ptr(), k as c_int, out_ptrs.as_ptr(), o as c_int) })?;
+            pos += k;
+            produced += o;
+            progress.add_done(o as u64);
+        }
+        progress.check()?;
+        let rest = out_len - produced;
+        if rest > 0 {
+            let out_ptrs: Vec<*mut f32> = out.iter_mut().map(|c| c[produced..].as_mut_ptr()).collect();
+            // SAFETY: `rest` frames writable at each output pointer.
+            ok(unsafe { fe_ss_flush(s.0, out_ptrs.as_ptr(), rest as c_int, speed_at(1.0) as f32) })?;
+            progress.add_done(rest as u64);
+        }
+        for c in out.iter_mut() {
+            for x in c.iter_mut() {
+                if !x.is_finite() {
+                    *x = 0.0;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ============================================================ Sliding Stretch
+
+/// Audacity's Sliding Stretch: tempo and pitch each glide from an initial
+/// to a final change across the selection, independently (Signalsmith
+/// Stretch, its speed and transposition set block by block).
+pub struct SlidingStretch;
+
+static SLIDE_PARAMS: [ParamSpec; 5] = [
+    ParamSpec::number("start_tempo", "Initial tempo change", "%", -50.0, 100.0, 0.0, 5.0, 1).limits(-90.0, 400.0),
+    ParamSpec::number("end_tempo", "Final tempo change", "%", -50.0, 100.0, 0.0, 5.0, 1).limits(-90.0, 400.0),
+    ParamSpec::number("start_pitch", "Initial pitch shift", "semitones", -12.0, 12.0, 0.0, 1.0, 2).limits(-48.0, 48.0),
+    ParamSpec::number("end_pitch", "Final pitch shift", "semitones", -12.0, 12.0, 0.0, 1.0, 2).limits(-48.0, 48.0),
+    ParamSpec::toggle("formants", "Preserve formants (voices keep their character)", false),
+];
+
+//                 start tempo, end tempo, start pitch, end pitch, formants
+static SLIDE_PRESETS: [Preset; 6] = [
+    Preset { name: "Slow down, same pitch", values: &[0.0, -50.0, 0.0, 0.0, 0.0] },
+    Preset { name: "Speed up, same pitch", values: &[0.0, 100.0, 0.0, 0.0, 0.0] },
+    Preset { name: "Pitch rises an octave, same tempo", values: &[0.0, 0.0, 0.0, 12.0, 0.0] },
+    Preset { name: "Pitch falls an octave, same tempo", values: &[0.0, 0.0, 0.0, -12.0, 0.0] },
+    Preset { name: "Winding down", values: &[0.0, -60.0, 0.0, -12.0, 0.0] },
+    Preset { name: "Winding up", values: &[-60.0, 0.0, -12.0, 0.0, 0.0] },
+];
+
+impl Effect for SlidingStretch {
+    fn id(&self) -> &'static str {
+        "sliding_stretch"
+    }
+    fn name(&self) -> &'static str {
+        "&Sliding Stretch..."
+    }
+    fn category(&self) -> Category {
+        Category::Special
+    }
+    fn params(&self) -> &'static [ParamSpec] {
+        &SLIDE_PARAMS
+    }
+    fn presets(&self) -> &'static [Preset] {
+        &SLIDE_PRESETS
+    }
+    fn render(&self) -> Render {
+        Render::Offline
+    }
+    fn create(&self, _: &Ctx, _: &[f32]) -> Box<dyn Processor> {
+        Box::new(NoOp)
+    }
+    fn offline(&self, input: &mut [Vec<f32>], params: &[f32], rate: f32) {
+        // Never cancelled.
+        let _ = self.offline_progress(input, params, rate, &Progress::none());
+    }
+    /// Progress counts output frames ("Stretching"). `input` is untouched if
+    /// cancelled or if the stretcher can't be made.
+    fn offline_progress(
+        &self,
+        input: &mut [Vec<f32>],
+        params: &[f32],
+        rate: f32,
+        progress: &Progress,
+    ) -> Result<(), Cancelled> {
+        progress.check()?;
+        let n = input.first().map_or(0, Vec::len);
+        let p = clamped(&SLIDE_PARAMS, params);
+        if n == 0 || p[..4].iter().all(|v| *v == 0.0) {
+            return Ok(());
+        }
+        let (t0, t1) = (1.0 + p[0] as f64 / 100.0, 1.0 + p[1] as f64 / 100.0);
+        let (s0, s1) = (p[2] as f64, p[3] as f64);
+        // Keep the result under the output cap: speed everything up a
+        // little if the slowest settings would run past it.
+        let mean_slowness = (1.0 / t0 + 1.0 / t1) / 2.0;
+        let max_frames = (MAX_OUT_SAMPLES / input.len().max(1)).max(n) as f64;
+        let boost = (n as f64 * mean_slowness * 1.05 / max_frames).max(1.0);
+        let speed_at = move |f: f64| (t0 + (t1 - t0) * f.clamp(0.0, 1.0)) * boost;
+        let transpose_at = move |f: f64| semitones_to_factor((s0 + (s1 - s0) * f.clamp(0.0, 1.0)) as f32);
+        progress.set_stage("Stretching");
+        progress.set_done(0);
+        let rate = sane_rate(rate);
+        match signalsmith::stretch_sliding(input, &speed_at, &transpose_at, rate, p[4] >= 0.5, progress) {
+            Ok(out) => replace(input, out),
+            Err(signalsmith::Fail::Cancelled) => return Err(Cancelled),
+            Err(signalsmith::Fail::Engine) => {}
+        }
+        Ok(())
+    }
 }
 
 // ===================================================================== Tests
@@ -1027,6 +1218,44 @@ mod tests {
     /// 2 s of 440 Hz left, 660 Hz right.
     fn stereo() -> Vec<Vec<f32>> {
         vec![sine(440.0, N), sine(660.0, N)]
+    }
+
+    #[test]
+    fn sliding_pitch_glides_and_keeps_the_length() {
+        // 0 → +12 semitones, tempo unchanged: same length, 440 Hz rising
+        // towards 880 Hz.
+        let out = run(&SlidingStretch, &[0.0, 0.0, 0.0, 12.0, 0.0], &stereo());
+        let len = out[0].len() as f32;
+        assert!((len / N as f32 - 1.0).abs() < 0.01, "{len}");
+        let start = freq(&out[0], 0.05, 0.15);
+        let end = freq(&out[0], 0.88, 0.97);
+        assert!((start - 440.0 * 2f32.powf(0.1 / 12.0 * 12.0)).abs() < 25.0, "start {start}");
+        assert!(end > 800.0 && end < 890.0, "end {end}");
+        // Stereo stays itself: the right channel is a fifth above.
+        let r = freq(&out[1], 0.88, 0.97);
+        assert!((r / end - 1.5).abs() < 0.03, "{r} / {end}");
+    }
+
+    #[test]
+    fn sliding_tempo_changes_the_length_but_not_the_pitch() {
+        // 0% → −50% (full speed slowing to half): length n · 2 ln 2 ≈ 1.39 n.
+        let out = run(&SlidingStretch, &[0.0, -50.0, 0.0, 0.0, 0.0], &stereo());
+        let ratio = out[0].len() as f64 / N as f64;
+        assert!((ratio - 2.0 * 2f64.ln()).abs() < 0.03, "{ratio}");
+        for (from, to) in [(0.05, 0.15), (0.85, 0.95)] {
+            let f = freq(&out[0], from, to);
+            assert!((f - 440.0).abs() < 8.0, "{f} at {from}");
+        }
+        assert!(out.iter().flatten().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn sliding_stretch_leaves_unchanged_settings_alone_and_mono_works() {
+        let input = stereo();
+        assert_eq!(run(&SlidingStretch, &[0.0; 5], &input), input);
+        let mono = vec![sine(300.0, N)];
+        let out = run(&SlidingStretch, &[50.0, 50.0, -5.0, 5.0, 1.0], &mono);
+        assert!(out[0].len() < N && out[0].iter().all(|x| x.is_finite()));
     }
 
     fn run(e: &dyn Effect, params: &[f32], input: &[Vec<f32>]) -> Vec<Vec<f32>> {

@@ -529,6 +529,9 @@ fn tick() {
             return;
         }
         if ev.finished && s.scan.is_none() {
+            if s.settings.reset_speed_on_stop {
+                s.play_speed = 1.0;
+            }
             s.update_status();
         } else if s.is_playing() {
             s.update_status();
@@ -1015,6 +1018,9 @@ impl App {
         self.scan = None;
         self.end_seek_preview();
         let was = self.is_playing();
+        if was && self.settings.reset_speed_on_stop {
+            self.play_speed = 1.0;
+        }
         let pos = self.here();
         if let Some(en) = self.engine.as_mut() {
             en.stop();
@@ -1183,6 +1189,12 @@ impl App {
             return;
         }
         let delta = self.amount_frames(amount);
+        // While playing, extend exactly as when stopped (from the cursor or
+        // selection edge, not the playback position) and leave playback
+        // alone: it doesn't start following the changed selection.
+        if self.is_playing() {
+            self.play_sel = None;
+        }
         let d = self.doc.as_mut().unwrap();
         let from = d.cursor();
         d.extend_selection(delta);

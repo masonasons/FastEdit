@@ -1,6 +1,6 @@
 //! The Effect menu, laid out like GoldWave's: effects in alphabetical order
-//! at the top level, with Filter, Stereo and Volume submenus in their
-//! alphabetical places. Mnemonics follow GoldWave's where the effect exists
+//! at the top level, with Filter, Stereo, Time and Pitch, and Volume
+//! submenus in their alphabetical places. Mnemonics follow GoldWave's where the effect exists
 //! there, and are unique within each menu.
 
 use wxdragon::prelude::*;
@@ -36,7 +36,6 @@ const LAYOUT: &[Entry] = &[
     Item("flanger", "Flan&ger..."),
     Item("invert", "&Invert"),
     Item("limiter", "&Limiter..."),
-    Item("pitch", "&Pitch..."),
     Item("reverb", "Re&verb..."),
     Item("reverse", "&Reverse"),
     Item("room_reverb", "Room Rever&b..."),
@@ -51,7 +50,12 @@ const LAYOUT: &[Entry] = &[
             ("swap", "Swap &Left and Right"),
         ],
     ),
-    Item("time", "&Time..."),
+    // GoldWave's Pitch and Time, with Audacity's Sliding Stretch beside
+    // them (no top-level letter was free for it).
+    Sub(
+        "&Time and Pitch",
+        &[("pitch", "&Pitch..."), ("sliding_stretch", "&Sliding Stretch..."), ("time", "&Time...")],
+    ),
     Item("tremolo", "Tre&molo..."),
     Sub(
         "Vol&ume",

@@ -1,6 +1,8 @@
 //! Options > Keyboard Shortcuts: change any command's shortcuts, or load
-//! the GoldWave or Sound Forge layout. Every control is labelled; the list
-//! items read "Category, Command: keys".
+//! the GoldWave or Sound Forge layout. Every control is labelled. Commands
+//! are in a tree: a branch per category (File, Edit, Playback...),
+//! collapsed at first, each command reading "Command: keys"; both levels
+//! sorted alphabetically.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -13,7 +15,7 @@ use crate::state::with;
 fn item_text(c: &Command, map: &Keymap) -> String {
     let keys = map.keys_text(&c.id);
     let keys = if keys.is_empty() { "no shortcut".to_string() } else { keys };
-    format!("{}, {}: {keys}", c.category, c.name)
+    format!("{}: {keys}", c.name)
 }
 
 fn labelled(parent: &Dialog, sizer: &BoxSizer, text: &str) {
@@ -71,23 +73,44 @@ pub fn show() {
     let root = BoxSizer::builder(Orientation::Vertical).build();
 
     labelled(&dlg, &root, "Commands");
-    let items: Vec<String> = cmds.iter().map(|c| item_text(c, &map.borrow())).collect();
-    let refs: Vec<&str> = items.iter().map(String::as_str).collect();
-    // Sorted (by category, then name), so list positions aren't command
-    // positions: commands are found by the text shown for them.
-    let list = ListBox::builder(&dlg).with_size(Size::new(520, 300)).with_style(ListBoxStyle::Sort).build();
-    list.set_items(&refs);
+    let texts: Vec<String> = cmds.iter().map(|c| item_text(c, &map.borrow())).collect();
+    let list = TreeCtrl::builder(&dlg)
+        .with_size(Size::new(520, 300))
+        .with_style(TreeCtrlStyle::HasButtons | TreeCtrlStyle::LinesAtRoot | TreeCtrlStyle::HideRoot)
+        .build();
+    list.set_accessibility_label("Commands");
+    // A branch per category, in order of first appearance; each command's
+    // item carries its index into `cmds`, which is how it's found again.
+    let tree_root = list.add_root("Commands", None, None).expect("tree root");
+    let mut branches: Vec<(&str, TreeItemId)> = Vec::new();
+    let mut items: Vec<Option<TreeItemId>> = Vec::with_capacity(cmds.len());
+    for (i, c) in cmds.iter().enumerate() {
+        let branch = match branches.iter().find(|(cat, _)| *cat == c.category) {
+            Some((_, b)) => b.clone(),
+            None => {
+                let b = list.append_item(&tree_root, c.category, None, None).expect("category branch");
+                branches.push((c.category, b.clone()));
+                b
+            }
+        };
+        items.push(list.append_item_with_data(&branch, &texts[i], i, None, None));
+    }
+    list.sort_children(&tree_root);
+    for (_, b) in &branches {
+        list.sort_children(b);
+    }
+    let items = Rc::new(items);
     // The text currently shown for each command, in `cmds` order.
-    let shown: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(items.clone()));
+    let shown: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(texts));
     let selected_cmd = {
-        let (cmds, shown) = (cmds.clone(), shown.clone());
+        let cmds = cmds.clone();
         move || -> Option<Command> {
-            let text = list.get_string_selection()?;
-            let i = shown.borrow().iter().position(|t| *t == text)?;
+            let item = list.get_selection()?;
+            let data = list.get_custom_data_direct(&item)?;
+            let i = *data.downcast_ref::<usize>()?;
             cmds.get(i).cloned()
         }
     };
-    list.set_accessibility_label("Commands");
     root.add(&list, 1, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right, 8);
 
     labelled(&dlg, &root, "Shortcuts for this command");
@@ -127,18 +150,18 @@ pub fn show() {
 
     // Refill the command texts and the selected command's shortcut list.
     let refresh = {
-        let (cmds, map, shown, selected_cmd) = (cmds.clone(), map.clone(), shown.clone(), selected_cmd.clone());
+        let (cmds, map, shown, selected_cmd, items) =
+            (cmds.clone(), map.clone(), shown.clone(), selected_cmd.clone(), items.clone());
         move || {
             let m = map.borrow();
             for (i, c) in cmds.iter().enumerate() {
                 let t = item_text(c, &m);
-                let old = shown.borrow()[i].clone();
-                if old == t {
+                if shown.borrow()[i] == t {
                     continue;
                 }
                 // The name leads the text, so the item keeps its place.
-                if let Some(pos) = (0..list.get_count()).find(|&p| list.get_string(p).as_deref() == Some(old.as_str())) {
-                    list.set_string(pos, &t);
+                if let Some(item) = &items[i] {
+                    list.set_item_text(item, &t);
                 }
                 shown.borrow_mut()[i] = t;
             }
@@ -161,7 +184,7 @@ pub fn show() {
         let (cmds, map, r, selected_cmd) = (cmds.clone(), map.clone(), refresh.clone(), selected_cmd.clone());
         add.on_click(move |_| {
             let Some(c) = selected_cmd() else {
-                with(|s| s.say("Choose a command first"));
+                with(|s| s.say("Choose a command first (not a category)"));
                 return;
             };
             let Some(combo) = capture(&dlg, &c.name) else { return };
@@ -215,7 +238,10 @@ pub fn show() {
         });
     }
 
-    list.set_selection(0, true);
+    // Categories start collapsed; start on the first one.
+    if let Some((first_branch, _)) = list.get_first_child(&tree_root) {
+        list.select_item(&first_branch);
+    }
     refresh();
     list.set_focus();
     let accepted = dlg.show_modal() == ID_OK;
