@@ -323,15 +323,41 @@ pub fn save(path: &Path, audio: &Audio, format: SaveFormat) -> Result<(), IoErro
 /// cancelled. A cancelled (or failed) save removes its temp file and never
 /// touches `path`; once this returns `Ok` the file is saved.
 pub fn save_with(path: &Path, audio: &Audio, format: SaveFormat, progress: &Progress) -> Result<(), IoError> {
+    save_with_loop(path, audio, format, None, progress)
+}
+
+/// [`save_with`], storing `lp` as the file's loop points (WAV `smpl`
+/// chunk, FLAC LOOPSTART / LOOPLENGTH comments; MP3 and Ogg Vorbis files
+/// don't get them).
+pub fn save_with_loop(
+    path: &Path,
+    audio: &Audio,
+    format: SaveFormat,
+    lp: Option<crate::loops::LoopPoints>,
+    progress: &Progress,
+) -> Result<(), IoError> {
     progress.set_stage(if matches!(format, SaveFormat::Wav(_)) { "Writing" } else { "Encoding" });
     progress.set_done(0);
     progress.set_total(audio.len() as u64);
     // Cancelled before starting: don't even create the temp file.
     progress.check()?;
     let p = progress;
+    let lp = lp.filter(|l| l.end <= audio.len() as u64);
     match format {
-        SaveFormat::Wav(w) => via_temp(path, p, |tmp| write_wav(tmp, audio, w, p)),
-        SaveFormat::Flac { bits } => via_temp(path, p, |tmp| crate::encode::write_flac(tmp, audio, bits, p)),
+        SaveFormat::Wav(w) => via_temp(path, p, |tmp| {
+            write_wav(tmp, audio, w, p)?;
+            match lp {
+                Some(l) => crate::loops::add_to_wav(tmp, l, audio.rate()).map_err(IoError::from),
+                None => Ok(()),
+            }
+        }),
+        SaveFormat::Flac { bits } => via_temp(path, p, |tmp| {
+            crate::encode::write_flac(tmp, audio, bits, p)?;
+            match lp {
+                Some(l) => crate::loops::add_to_flac(tmp, l).map_err(IoError::from),
+                None => Ok(()),
+            }
+        }),
         SaveFormat::Mp3 { kbps } => via_temp(path, p, |tmp| crate::encode::write_mp3(tmp, audio, kbps, p)),
         SaveFormat::Vorbis { quality } => {
             via_temp(path, p, |tmp| crate::encode::write_vorbis(tmp, audio, quality, p))

@@ -100,10 +100,11 @@ impl PlayMode {
     }
 }
 
-const TIME_FORMATS: [(TimeFormat, &str, &str); 3] = [
+const TIME_FORMATS: [(TimeFormat, &str, &str); 4] = [
     (TimeFormat::Clock, "clock", "Minutes and seconds (1:23.456)"),
     (TimeFormat::Seconds, "seconds", "Seconds (83.456 s)"),
     (TimeFormat::Samples, "samples", "Samples"),
+    (TimeFormat::FollowZoom, "follow_zoom", "Follow the zoom step (samples when zoomed to samples)"),
 ];
 
 

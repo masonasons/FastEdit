@@ -223,6 +223,15 @@ pub fn command(id: i32) {
             with(|s| s.set_channel_mask(fastedit_core::ChannelMask::ALL));
         }
         ids::SELECT_CHANNELS => dialogs::select_channels(),
+        ids::LOOP_SET => {
+            with(|s| s.loop_to_selection());
+        }
+        ids::LOOP_SELECT => {
+            with(|s| s.select_loop());
+        }
+        ids::LOOP_REMOVE => {
+            with(|s| s.remove_loop());
+        }
         ids::SEEK_AUDIO => {
             with(|s| s.toggle_seek_audio());
         }

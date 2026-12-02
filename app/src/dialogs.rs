@@ -209,7 +209,7 @@ fn parse_position(text: &str, rate: u32, samples: bool) -> Option<usize> {
 /// "sample based range") sample numbers.
 pub fn set_markers() {
     let Some((f, rate, sel, fmt)) =
-        with(|s| (s.frame, s.rate(), s.doc.as_ref().map(|d| d.selection()), s.settings.time_format))
+        with(|s| (s.frame, s.rate(), s.doc.as_ref().map(|d| d.selection()), s.time_format()))
     else {
         return;
     };
@@ -263,24 +263,46 @@ pub fn set_markers() {
     }
 }
 
+/// Control > Go To: a time or (Positions in: Samples) a sample number.
 pub fn go_to() {
-    let Some((f, rate, here)) = with(|s| (s.frame, s.rate(), s.here())) else { return };
+    let Some((f, rate, here, fmt)) = with(|s| (s.frame, s.rate(), s.here(), s.time_format())) else { return };
     if with(|s| s.need_doc()) != Some(true) {
         return;
     }
+    let in_samples = fmt == time::TimeFormat::Samples;
     let form = Form::new(&f, "Go To");
-    let t = form.text("Time", &time::format_clock(here as f64 / rate as f64));
+    let units = form.choice("Positions in", &["Time", "Samples"], in_samples as usize);
+    let t = form.text("Position", &format_position(here, rate, in_samples));
+    // Switching units rewrites what's typed in the new units.
+    let samples = std::rc::Rc::new(std::cell::Cell::new(in_samples));
+    {
+        let samples = samples.clone();
+        units.on_selection_changed(move |_| {
+            let now = units.get_selection() == Some(1);
+            let was = samples.replace(now);
+            if now != was
+                && let Some(fr) = parse_position(&t.get_value(), rate, was)
+            {
+                t.set_value(&format_position(fr, rate, now));
+            }
+        });
+    }
     form.finish_layout(&[]);
+    t.set_focus();
     loop {
         if !form.show() {
             return;
         }
-        match parse_time(&t.get_value(), rate) {
+        let s = samples.get();
+        match parse_position(&t.get_value(), rate, s) {
             Some(fr) => {
                 with(|s| s.move_to(fr));
                 return;
             }
-            None => invalid("Enter a time like 1:23.5", &t),
+            None => {
+                let msg = if s { "Enter a sample number like 44100" } else { "Enter a time like 1:23.5" };
+                invalid(msg, &t);
+            }
         }
     }
 }

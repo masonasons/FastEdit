@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::audio::Audio;
 use crate::channels::ChannelMask;
+use crate::loops::LoopPoints;
 
 /// Selection between the start and finish markers, GoldWave style. Always
 /// `start <= end`. A fresh document selects everything.
@@ -32,6 +33,7 @@ struct Snapshot {
     audio: Audio,
     sel: Selection,
     cursor: usize,
+    loop_points: Option<LoopPoints>,
 }
 
 pub struct Document {
@@ -47,6 +49,9 @@ pub struct Document {
     pub undo_limit: usize,
     /// The channels edits and effects act on (see [`ChannelMask`]).
     chans: ChannelMask,
+    /// Loop points, read from and saved to the file (WAV, FLAC). They move
+    /// with edits before them; undo restores them.
+    loop_points: Option<LoopPoints>,
 }
 
 impl Document {
@@ -62,7 +67,49 @@ impl Document {
             redo: Vec::new(),
             undo_limit: 200,
             chans: ChannelMask::ALL,
+            loop_points: None,
         }
+    }
+
+    // ---- loop points ------------------------------------------------------
+
+    pub fn loop_points(&self) -> Option<LoopPoints> {
+        self.loop_points
+    }
+
+    /// Set the loop as loaded from the file (not an edit: no undo step).
+    pub fn with_loop_points(mut self, lp: Option<LoopPoints>) -> Self {
+        self.loop_points = lp.filter(|l| l.end <= self.len() as u64);
+        self
+    }
+
+    /// Edit > Loop Points: set them (None removes them). Undoable. False if
+    /// nothing changed.
+    pub fn set_loop_points(&mut self, label: &str, lp: Option<LoopPoints>) -> bool {
+        // A loop past the end is refused (not taken as "remove").
+        if lp.is_some_and(|l| l.end > self.len() as u64) || lp == self.loop_points {
+            return false;
+        }
+        self.checkpoint(label);
+        self.loop_points = lp;
+        true
+    }
+
+    /// Move the loop for `range` having been replaced by `new_len` frames:
+    /// points after it shift, points inside it stay in what replaced it.
+    fn shift_loop(&mut self, range: Range<usize>, new_len: usize) {
+        let Some(lp) = self.loop_points else { return };
+        let (s, e, n) = (range.start as u64, range.end as u64, new_len as u64);
+        let f = |p: u64| {
+            if p <= s {
+                p
+            } else if p >= e {
+                p - (e - s) + n
+            } else {
+                s + (p - s).min(n)
+            }
+        };
+        self.loop_points = LoopPoints::new(f(lp.start), f(lp.end));
     }
 
     // ---- channel selection ------------------------------------------------
@@ -220,7 +267,13 @@ impl Document {
     // ---- undo -------------------------------------------------------------
 
     fn snapshot(&self, label: &str) -> Snapshot {
-        Snapshot { label: label.into(), audio: self.audio.clone(), sel: self.sel, cursor: self.cursor }
+        Snapshot {
+            label: label.into(),
+            audio: self.audio.clone(),
+            sel: self.sel,
+            cursor: self.cursor,
+            loop_points: self.loop_points,
+        }
     }
 
     /// Record the current state before a modification.
@@ -261,6 +314,7 @@ impl Document {
         self.audio = s.audio;
         self.sel = s.sel;
         self.cursor = s.cursor.min(self.audio.len());
+        self.loop_points = s.loop_points;
         self.modified = true;
     }
 
@@ -270,6 +324,8 @@ impl Document {
     pub fn replace_audio(&mut self, label: &str, audio: Audio) {
         self.checkpoint(label);
         self.audio = audio;
+        let len = self.len() as u64;
+        self.loop_points = self.loop_points.filter(|l| l.end <= len);
         self.select_all();
         self.cursor = self.cursor.min(self.len());
     }
@@ -293,6 +349,7 @@ impl Document {
     /// rectangular.
     fn splice(&mut self, range: Range<usize>, with: &Audio) {
         if self.all_channels() {
+            self.shift_loop(range.clone(), with.len());
             self.audio.splice(range, with);
             return;
         }
@@ -397,6 +454,9 @@ impl Document {
         }
         self.checkpoint("Trim");
         if self.all_channels() {
+            let (s, len) = (self.sel.start, self.len());
+            self.shift_loop(self.sel.end..len, 0);
+            self.shift_loop(0..s, 0);
             self.audio.crop(self.sel.range());
         } else {
             let kept = self.audio.slice(self.sel.range());
@@ -960,6 +1020,41 @@ mod tests {
         assert!(m.sample(0, 540) < 0.2, "{}", m.sample(0, 540));
         // Back up long after the clipboard stops.
         assert!((m.sample(0, 2900) - 0.5).abs() < 0.01, "{}", m.sample(0, 2900));
+    }
+
+    #[test]
+    fn loop_points_follow_edits_and_undo() {
+        let lp = |s, e| LoopPoints::new(s, e);
+        let mut d = counting_stereo(100).with_loop_points(lp(40, 60));
+        assert_eq!(d.loop_points(), lp(40, 60));
+        // Deleting before the loop moves it back.
+        d.set_selection(10, 20);
+        d.delete();
+        assert_eq!(d.loop_points(), lp(30, 50));
+        // Pasting before it moves it on.
+        let clip = Audio::from_planar(1000, vec![vec![0.0; 5], vec![0.0; 5]]);
+        d.set_cursor(0);
+        d.paste(&clip);
+        assert_eq!(d.loop_points(), lp(35, 55));
+        // Deleting into the loop's start pulls the start in.
+        d.set_selection(30, 40);
+        d.delete();
+        assert_eq!(d.loop_points(), lp(30, 45));
+        // Undo puts each step back.
+        d.undo();
+        assert_eq!(d.loop_points(), lp(35, 55));
+        // Trimming to a selection inside it keeps the part that's left.
+        d.set_selection(45, 80);
+        d.trim();
+        assert_eq!(d.loop_points(), lp(0, 10));
+        // Setting and removing are undoable edits.
+        assert!(d.set_loop_points("Set loop", lp(2, 8)));
+        assert!(d.set_loop_points("Remove loop", None));
+        assert_eq!(d.loop_points(), None);
+        d.undo();
+        assert_eq!(d.loop_points(), lp(2, 8));
+        // A loop past the end is refused.
+        assert!(!d.set_loop_points("Set loop", lp(0, 10_000)));
     }
 
     #[test]

@@ -31,6 +31,10 @@ pub const NEXT_CHANNEL: Id = 1120;
 pub const PREV_CHANNEL: Id = 1121;
 pub const ALL_CHANNELS: Id = 1122;
 pub const SELECT_CHANNELS: Id = 1123;
+/// Edit > Loop Points.
+pub const LOOP_SET: Id = 1130;
+pub const LOOP_SELECT: Id = 1131;
+pub const LOOP_REMOVE: Id = 1132;
 
 pub const PLAY1: Id = 1201;
 pub const PLAY2: Id = 1202;
@@ -75,4 +79,13 @@ pub const SOUND_BASE: Id = 1700;
 pub const SOUND_LAST: Id = 1799;
 
 /// Effects occupy EFFECT_BASE + index into the registry.
-pub const EFFECT_BASE: Id = 5000;
+///
+/// Keep every id here out of 4999..=5999: wxWidgets reserves that range
+/// for its stock items (wxID_OPEN = 5000, wxID_NEW = 5002, wxID_SAVE =
+/// 5003...) and gives menu items with those ids the stock shortcuts, so
+/// effects there showed "Ctrl+O", "Ctrl+N", "Ctrl+S" in their labels.
+pub const EFFECT_BASE: Id = 10000;
+
+/// wxWidgets' reserved stock ids (`wxID_LOWEST..=wxID_HIGHEST`).
+#[cfg(test)]
+pub const WX_RESERVED: std::ops::RangeInclusive<Id> = 4999..=5999;

@@ -6,10 +6,12 @@ pub mod channels;
 pub mod document;
 mod encode;
 pub mod io;
+pub mod loops;
 pub mod progress;
 pub mod time;
 
 pub use audio::{Audio, AudioBuilder};
 pub use channels::{ChannelMask, channel_name};
+pub use loops::LoopPoints;
 pub use document::{Document, Duck, MixOptions, Selection};
 pub use progress::{Cancelled, Progress};

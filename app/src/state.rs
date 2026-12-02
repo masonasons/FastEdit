@@ -286,6 +286,13 @@ fn build_menus() -> MenuBar {
         .append_item(ids::SELECT_CHANNELS, &l(ids::SELECT_CHANNELS, "&Select Channels..."), "Choose any set of channels")
         .build();
     edit.append_submenu(channels, "C&hannels", "Which channels edits and effects act on");
+    // Loop points kept in WAV and FLAC files.
+    let loops = Menu::builder()
+        .append_item(ids::LOOP_SET, &l(ids::LOOP_SET, "&Set to Selection"), "Make the selection the sound's loop")
+        .append_item(ids::LOOP_SELECT, &l(ids::LOOP_SELECT, "Se&lect Loop"), "Select the loop")
+        .append_item(ids::LOOP_REMOVE, &l(ids::LOOP_REMOVE, "&Remove"), "Remove the loop points")
+        .build();
+    edit.append_submenu(loops, "L&oop Points", "Loop points saved in WAV and FLAC files");
     let control = Menu::builder()
         // Play labels are filled in from Settings by `update_play_labels`.
         .append_item(ids::PLAY1, &l(ids::PLAY1, "Play &1"), "Play button 1; set what it does in Settings")
@@ -358,12 +365,19 @@ fn build_menus() -> MenuBar {
         .append(effects, "Effe&cts")
         .append(tools, "&Tools")
         .append(options, "&Options")
-        .append(window, "&Window")
+        .append(window, WINDOW_MENU_TITLE)
         .append(help, "&Help")
         .build()
 }
 
 const NO_SOUNDS_LABEL: &str = "No sounds open";
+
+/// The open-sounds menu. On macOS wxWidgets takes a menu titled "Window" as
+/// the system Window menu: every time the menu bar is installed (e.g. when
+/// a dialog closes) it empties it and fills in Minimize, Zoom and the
+/// window list, so removing our own items from it afterwards aborted the
+/// app (issue #2). There it's "Sounds", beside the system's Window menu.
+const WINDOW_MENU_TITLE: &str = if cfg!(target_os = "macos") { "&Sounds" } else { "&Window" };
 
 impl App {
     /// Show each play key's configured action in the Control menu, so the
@@ -534,7 +548,13 @@ impl App {
     }
 
     pub fn fmt(&self, frames: usize) -> String {
-        time::format_frames(frames, self.rate(), self.settings.time_format)
+        time::format_frames(frames, self.rate(), self.time_format())
+    }
+
+    /// The time format in use now ("Follow the zoom step" resolved against
+    /// the current zoom).
+    pub fn time_format(&self) -> time::TimeFormat {
+        self.settings.time_format.for_step(ZOOM_LEVELS[self.zoom])
     }
 
     /// The transport's state. The audio heard after moving while stopped
@@ -587,7 +607,10 @@ impl App {
     /// `ends_here`: the short piece ends at `to` instead of starting there.
     fn seek_preview_at(&mut self, from: usize, to: usize, ends_here: bool) {
         self.end_seek_preview();
-        if !self.settings.seek_audio {
+        // Nothing moved (a marker blocked by the other one, the cursor at
+        // an end of the sound): play nothing, so the same piece repeating
+        // isn't mistaken for a step too small to hear.
+        if !self.settings.seek_audio || from == to {
             return;
         }
         let (Some(doc), Some(en)) = (&self.doc, self.engine.as_mut()) else { return };
@@ -867,7 +890,7 @@ impl App {
             self.say("Clipboard is empty");
             return;
         };
-        let len = time::format_frames(clip.len(), clip.rate(), self.settings.time_format);
+        let len = time::format_frames(clip.len(), clip.rate(), self.time_format());
         self.add_doc(Document::new(clip, None));
         let msg = format!("New sound from the clipboard, {len}. {}", self.position_text());
         self.say(&msg);
@@ -1237,6 +1260,57 @@ impl App {
         }
     }
 
+    // ---- loop points ----
+
+    /// Edit > Loop Points > Set to Selection.
+    pub fn loop_to_selection(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        let d = self.doc.as_mut().unwrap();
+        let sel = d.selection();
+        let Some(lp) = fastedit_core::LoopPoints::new(sel.start as u64, sel.end as u64) else {
+            self.say("Select the part to loop first");
+            return;
+        };
+        if d.set_loop_points("Set loop points", Some(lp)) {
+            let msg = format!("Loop from {} to {}", self.fmt(sel.start), self.fmt(sel.end));
+            self.refresh();
+            self.say(&msg);
+        } else {
+            self.say("That's already the loop");
+        }
+    }
+
+    /// Edit > Loop Points > Select Loop.
+    pub fn select_loop(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        let d = self.doc.as_mut().unwrap();
+        let Some(lp) = d.loop_points() else {
+            self.say("No loop points");
+            return;
+        };
+        d.set_selection(lp.start as usize, lp.end as usize);
+        let msg = format!("Loop selected, {} to {}", self.fmt(lp.start as usize), self.fmt(lp.end as usize));
+        self.update_status();
+        self.say(&msg);
+    }
+
+    /// Edit > Loop Points > Remove.
+    pub fn remove_loop(&mut self) {
+        if !self.need_doc() {
+            return;
+        }
+        if self.doc.as_mut().unwrap().set_loop_points("Remove loop points", None) {
+            self.refresh();
+            self.say("Loop points removed");
+        } else {
+            self.say("No loop points");
+        }
+    }
+
     /// Number pad 5: jump to the other end of the selection.
     pub fn cursor_other_end(&mut self) {
         if !self.need_doc() {
@@ -1560,7 +1634,7 @@ impl App {
                 }
             }
             5 => format!(
-                "{}{}, {}, {} hertz, {}{}",
+                "{}{}, {}, {} hertz, {}{}{}",
                 self.current_name(),
                 if d.modified { ", modified" } else { "" },
                 self.fmt(d.len()),
@@ -1574,6 +1648,10 @@ impl App {
                     String::new()
                 } else {
                     format!(", {} selected", d.channel_mask().describe(d.channels()))
+                },
+                match d.loop_points() {
+                    Some(lp) => format!(", loop from {} to {}", self.fmt(lp.start as usize), self.fmt(lp.end as usize)),
+                    None => String::new(),
                 },
             ),
             _ => {
@@ -1822,12 +1900,14 @@ pub fn open_paths(paths: Vec<PathBuf>) {
         match result {
             Ok(audio) => {
                 let msg = with(|s| {
-                    let doc = Document::new(audio, Some(path));
+                    let lp = fastedit_core::loops::read(&path);
+                    let doc = Document::new(audio, Some(path)).with_loop_points(lp);
                     let info = format!(
-                        "{}, {} hertz, {}",
+                        "{}, {} hertz, {}{}",
                         s.fmt_len(&doc),
                         doc.rate(),
-                        if doc.channels() == 1 { "mono".into() } else { format!("{} channels", doc.channels()) }
+                        if doc.channels() == 1 { "mono".into() } else { format!("{} channels", doc.channels()) },
+                        if doc.loop_points().is_some() { ", has loop points" } else { "" }
                     );
                     s.add_doc(doc);
                     format!("{}, {info}", s.current_name())
@@ -1863,7 +1943,7 @@ pub fn open_paths(paths: Vec<PathBuf>) {
 
 impl App {
     fn fmt_len(&self, d: &Document) -> String {
-        time::format_frames(d.len(), d.rate(), self.settings.time_format)
+        time::format_frames(d.len(), d.rate(), self.time_format())
     }
 }
 
@@ -1903,10 +1983,14 @@ pub fn save(ask: bool) -> bool {
         _ => ask_save_path(&frame, "Save sound as", fmt),
     };
     let Some((target, fmt)) = target else { return false };
-    let audio = with(|s| s.doc.as_ref().unwrap().audio().clone()).unwrap();
+    let (audio, lp) = with(|s| {
+        let d = s.doc.as_ref().unwrap();
+        (d.audio().clone(), d.loop_points())
+    })
+    .unwrap();
     let r = {
         let target = target.clone();
-        crate::progress::run("Saving", move |p| io::save_with(&target, &audio, fmt, p))
+        crate::progress::run("Saving", move |p| io::save_with_loop(&target, &audio, fmt, lp, p))
     };
     with(|s| match r {
         Ok(()) => {
@@ -1931,7 +2015,16 @@ pub fn save(ask: bool) -> bool {
 }
 
 pub fn save_selection() {
-    let Some((frame, fmt, clip)) = with(|s| (s.frame, s.save_format, s.doc.as_ref().and_then(Document::copy))) else {
+    let Some((frame, fmt, clip, lp)) = with(|s| {
+        let d = s.doc.as_ref();
+        // A loop wholly inside the selection goes with it.
+        let lp = d.and_then(|d| {
+            let (sel, lp) = (d.selection(), d.loop_points()?);
+            let (a, b) = (sel.start as u64, sel.end as u64);
+            (lp.start >= a && lp.end <= b).then(|| fastedit_core::LoopPoints::new(lp.start - a, lp.end - a)).flatten()
+        });
+        (s.frame, s.save_format, d.and_then(Document::copy), lp)
+    }) else {
         return;
     };
     let Some(clip) = clip else {
@@ -1941,7 +2034,7 @@ pub fn save_selection() {
     let Some((target, fmt)) = ask_save_path(&frame, "Save selection as", fmt) else { return };
     let r = {
         let target = target.clone();
-        crate::progress::run("Saving selection", move |p| io::save_with(&target, &clip, fmt, p))
+        crate::progress::run("Saving selection", move |p| io::save_with_loop(&target, &clip, fmt, lp, p))
     };
     with(|s| match r {
         Ok(()) => s.say("Selection saved"),

@@ -341,6 +341,14 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, &Window, Help.
   seek audio on): marker nudges, `[`/`]`, marker-to commands and Sound
   Forge's selection extending go through `marker_preview`. For the finish
   marker the short piece ends at the marker.
+- Seek / marker audio plays nothing when nothing moved (a marker blocked
+  by the other, the cursor at an end), so a repeated piece isn't mistaken
+  for a tiny step.
+- Speech > Time format "Follow the zoom step": samples while the zoom
+  step is in samples, clock time otherwise (`TimeFormat::FollowZoom`,
+  resolved by `App::time_format()`; use that, not `settings.time_format`).
+- Go To and Set Markers have "Positions in: Time / Samples"
+  (`dialogs::parse_position` / `format_position`).
 - Set Markers has "Positions in: Time / Samples" (GoldWave's time/sample
   based range; starts in samples when the time format is Samples) and
   converts the fields on switching (`dialogs::parse_position` /
@@ -350,6 +358,33 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, &Window, Help.
   (`MixOptions::duck`, `Duck { threshold, depth }`): where the clipboard at
   its mix volume is above the threshold the original drops by "Duck by"
   dB, 10 ms down, 150 ms hold, 300 ms back up (`duck_gains`, tested).
+
+## Loop points
+
+- `fastedit_core::loops` (tested): WAV `smpl` chunk (first loop; end
+  inclusive in the file) and FLAC `LOOPSTART`/`LOOPLENGTH` (or `LOOPEND`)
+  Vorbis comments. Read on open (`loops::read`); written by
+  `io::save_with_loop` (appends `smpl` / rewrites the FLAC metadata). MP3
+  and Ogg saves don't carry them.
+- `Document::loop_points` moves with edits before it (`shift_loop` in
+  `splice` and `trim`), is part of undo snapshots, and `set_loop_points` is
+  an undoable edit. Edit > Loop Points: Set to Selection, Select Loop,
+  Remove (unbound commands `loop_set`/`loop_select`/`loop_remove`). Save
+  Selection As keeps a loop that lies inside the selection.
+
+## Menu ids
+
+- Keep every id in `app/src/ids.rs` out of 4999..=5999 (wxWidgets' stock
+  range: wxID_OPEN = 5000, wxID_NEW = 5002, wxID_SAVE = 5003...). wx gives
+  items with stock ids the stock shortcuts, which is how effects once showed
+  "Ctrl+O" in their labels. Effects start at 10000; a keymap test checks.
+
+## macOS notes
+
+- Don't title a menu "Window" there: wxWidgets takes it as the system
+  Window menu and empties it whenever the menu bar is installed, so later
+  removals of our items aborted (issue #2). The open-sounds menu is
+  "Sounds" on macOS (`state::WINDOW_MENU_TITLE`).
 
 ## Roadmap / not done
 

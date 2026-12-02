@@ -10,6 +10,21 @@ pub enum TimeFormat {
     Seconds,
     /// Raw sample frame index.
     Samples,
+    /// Samples while the zoom step is in samples, otherwise `Clock`
+    /// (resolve with [`TimeFormat::for_step`] before formatting).
+    FollowZoom,
+}
+
+impl TimeFormat {
+    /// The format to use while moving by `step`: `FollowZoom` becomes
+    /// samples for sample steps and clock time otherwise.
+    pub fn for_step(self, step: Step) -> TimeFormat {
+        match (self, step) {
+            (TimeFormat::FollowZoom, Step::Samples(_)) => TimeFormat::Samples,
+            (TimeFormat::FollowZoom, Step::Millis(_)) => TimeFormat::Clock,
+            (f, _) => f,
+        }
+    }
 }
 
 /// Format a frame position.
@@ -17,7 +32,21 @@ pub fn format_frames(frames: usize, rate: u32, fmt: TimeFormat) -> String {
     match fmt {
         TimeFormat::Samples => format!("{frames} samples"),
         TimeFormat::Seconds => format!("{:.3} s", frames as f64 / rate as f64),
-        TimeFormat::Clock => format_clock(frames as f64 / rate as f64),
+        TimeFormat::Clock | TimeFormat::FollowZoom => format_clock(frames as f64 / rate as f64),
+    }
+}
+
+#[cfg(test)]
+mod follow_zoom_tests {
+    use super::*;
+
+    #[test]
+    fn follow_zoom_speaks_samples_only_at_sample_steps() {
+        let f = TimeFormat::FollowZoom;
+        assert_eq!(f.for_step(Step::Samples(10)), TimeFormat::Samples);
+        assert_eq!(f.for_step(Step::Millis(100)), TimeFormat::Clock);
+        assert_eq!(TimeFormat::Seconds.for_step(Step::Samples(1)), TimeFormat::Seconds);
+        assert_eq!(format_frames(441, 44100, f.for_step(Step::Samples(10))), "441 samples");
     }
 }
 

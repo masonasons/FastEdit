@@ -355,6 +355,9 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
         ("prev_channel", "Select the previous channel", "Channels", Menu(ids::PREV_CHANNEL)),
         ("all_channels", "Select all channels", "Channels", Menu(ids::ALL_CHANNELS)),
         ("select_channels", "Choose channels", "Channels", Menu(ids::SELECT_CHANNELS)),
+        ("loop_set", "Set the loop points to the selection", "Loop points", Menu(ids::LOOP_SET)),
+        ("loop_select", "Select the loop", "Loop points", Menu(ids::LOOP_SELECT)),
+        ("loop_remove", "Remove the loop points", "Loop points", Menu(ids::LOOP_REMOVE)),
         ("play1", "Play button 1 (set in Settings)", "Playback", Menu(ids::PLAY1)),
         ("play2", "Play button 2 (set in Settings)", "Playback", Menu(ids::PLAY2)),
         ("play3", "Play button 3 (set in Settings)", "Playback", Menu(ids::PLAY3)),
@@ -815,6 +818,22 @@ impl Keymap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Menu ids in wxWidgets' stock range get stock shortcuts added to their
+    /// labels (an effect showed "Ctrl+O"), so no command may use one.
+    #[test]
+    fn no_menu_id_is_a_wx_stock_id() {
+        let all = commands();
+        for c in &all {
+            if let Action::Menu(id) = c.action {
+                assert!(!ids::WX_RESERVED.contains(&id), "{} uses stock id {id}", c.id);
+            }
+        }
+        // Every effect and generator, however many there are.
+        let last_effect = ids::EFFECT_BASE + fastedit_dsp::registry().len() as i32;
+        assert!(!ids::WX_RESERVED.contains(&ids::EFFECT_BASE) && last_effect < 32_000);
+        assert!(all.iter().any(|c| c.id == "effect:volume"));
+    }
 
     #[test]
     fn combos_round_trip() {
