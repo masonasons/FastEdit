@@ -284,9 +284,12 @@ checked).
 
 ## Keyboard model (main window)
 
-- The Keyboard Shortcuts dialog is a tree: a collapsed branch per category,
-  commands as leaves ("Name: keys"), both sorted; each leaf carries its
-  command index as item data (`get_custom_data_direct`).
+- The Keyboard Shortcuts dialog is a tree (`keymap_dialog::CommandTree`): a
+  collapsed branch per category, commands as leaves ("Name: keys"), both
+  sorted. **wxTreeCtrl is only native on Windows**; on GTK and macOS it's
+  drawn by wx and invisible to Orca / VoiceOver, so there it's a
+  wxDataViewTreeCtrl (GtkTreeView / NSOutlineView). Use native controls
+  (or DataView off Windows) for anything a screen reader must read.
 - **Every shortcut is editable** (Options > Keyboard Shortcuts, `keymap.rs` +
   `keymap_dialog.rs`), saved to `keys.ini` beside `settings.ini`. Commands
   have stable ids (`save`, `play1`, `scan_back`, `effect:<id>`,

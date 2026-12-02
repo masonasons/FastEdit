@@ -18,6 +18,135 @@ fn item_text(c: &Command, map: &Keymap) -> String {
     format!("{}: {keys}", c.name)
 }
 
+/// Commands grouped by category for the tree: categories, and the commands
+/// in each (index into `cmds`), both sorted by name.
+fn groups(cmds: &[Command]) -> Vec<(&'static str, Vec<usize>)> {
+    let mut out: Vec<(&'static str, Vec<usize>)> = Vec::new();
+    for (i, c) in cmds.iter().enumerate() {
+        match out.iter_mut().find(|(cat, _)| *cat == c.category) {
+            Some((_, v)) => v.push(i),
+            None => out.push((c.category, vec![i])),
+        }
+    }
+    out.sort_by_key(|(cat, _)| cat.to_lowercase());
+    for (_, v) in out.iter_mut() {
+        v.sort_by_key(|&i| cmds[i].name.to_lowercase());
+    }
+    out
+}
+
+/// The commands tree. Windows: the native tree view (wxTreeCtrl). Elsewhere
+/// wxTreeCtrl is drawn by wxWidgets itself and screen readers (Orca,
+/// VoiceOver) can't read it, so it's a wxDataViewTreeCtrl, which is GTK's
+/// own tree view on Linux and an NSOutlineView on macOS.
+#[derive(Clone)]
+struct CommandTree {
+    #[cfg(windows)]
+    tree: TreeCtrl,
+    #[cfg(windows)]
+    root: Rc<TreeItemId>,
+    #[cfg(not(windows))]
+    tree: DataViewTreeCtrl,
+    /// Each command's item (index into `cmds`).
+    #[cfg(windows)]
+    items: Rc<Vec<Option<TreeItemId>>>,
+    #[cfg(not(windows))]
+    items: Rc<Vec<Option<DataViewItem>>>,
+    /// Native item ids back to command indexes.
+    #[cfg(not(windows))]
+    ids: Rc<Vec<(usize, usize)>>,
+}
+
+impl CommandTree {
+    #[cfg(windows)]
+    fn new(dlg: &Dialog, groups: &[(&'static str, Vec<usize>)], texts: &[String]) -> Self {
+        let tree = TreeCtrl::builder(dlg)
+            .with_size(Size::new(520, 300))
+            .with_style(TreeCtrlStyle::HasButtons | TreeCtrlStyle::LinesAtRoot | TreeCtrlStyle::HideRoot)
+            .build();
+        tree.set_accessibility_label("Commands");
+        let root = tree.add_root("Commands", None, None).expect("tree root");
+        let mut items: Vec<Option<TreeItemId>> = (0..texts.len()).map(|_| None).collect();
+        for (cat, cmds) in groups {
+            let branch = tree.append_item(&root, cat, None, None).expect("category branch");
+            for &i in cmds {
+                // Each command's item carries its index, which is how it's
+                // found again.
+                items[i] = tree.append_item_with_data(&branch, &texts[i], i, None, None);
+            }
+        }
+        CommandTree { tree, root: Rc::new(root), items: Rc::new(items) }
+    }
+
+    #[cfg(not(windows))]
+    fn new(dlg: &Dialog, groups: &[(&'static str, Vec<usize>)], texts: &[String]) -> Self {
+        let tree = DataViewTreeCtrl::builder(dlg).with_size(Size::new(520, 300)).build();
+        tree.set_accessibility_label("Commands");
+        let top = DataViewItem::default();
+        let mut items: Vec<Option<DataViewItem>> = (0..texts.len()).map(|_| None).collect();
+        let mut ids = Vec::new();
+        for (cat, cmds) in groups {
+            let branch = tree.append_container(&top, cat, -1, -1);
+            for &i in cmds {
+                let item = tree.append_item(&branch, &texts[i], -1);
+                if let Some(id) = item.get_id::<std::ffi::c_void>() {
+                    ids.push((id as usize, i));
+                }
+                items[i] = Some(item);
+            }
+        }
+        CommandTree { tree, items: Rc::new(items), ids: Rc::new(ids) }
+    }
+
+    fn add_to(&self, sizer: &BoxSizer) {
+        sizer.add(&self.tree, 1, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right, 8);
+    }
+
+    fn focus(&self) {
+        self.tree.set_focus();
+    }
+
+    /// The selected command (None for a category).
+    fn selected(&self) -> Option<usize> {
+        #[cfg(windows)]
+        {
+            let item = self.tree.get_selection()?;
+            let data = self.tree.get_custom_data_direct(&item)?;
+            data.downcast_ref::<usize>().copied()
+        }
+        #[cfg(not(windows))]
+        {
+            let id = self.tree.get_selection()?.get_id::<std::ffi::c_void>()? as usize;
+            self.ids.iter().find(|(x, _)| *x == id).map(|(_, i)| *i)
+        }
+    }
+
+    fn set_text(&self, i: usize, text: &str) {
+        if let Some(Some(item)) = self.items.get(i) {
+            self.tree.set_item_text(item, text);
+        }
+    }
+
+    /// Select the first category.
+    fn select_first(&self) {
+        #[cfg(windows)]
+        if let Some((first, _)) = self.tree.get_first_child(&self.root) {
+            self.tree.select_item(&first);
+        }
+        #[cfg(not(windows))]
+        {
+            let top = DataViewItem::default();
+            if self.tree.get_child_count(&top) > 0 {
+                self.tree.select(&self.tree.get_nth_child(&top, 0));
+            }
+        }
+    }
+
+    fn on_selection_changed(&self, f: impl Fn() + 'static) {
+        self.tree.on_selection_changed(move |_| f());
+    }
+}
+
 fn labelled(parent: &Dialog, sizer: &BoxSizer, text: &str) {
     let l = StaticText::builder(parent).with_label(&format!("{text}:")).build();
     sizer.add(&l, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 8);
@@ -74,44 +203,14 @@ pub fn show() {
 
     labelled(&dlg, &root, "Commands");
     let texts: Vec<String> = cmds.iter().map(|c| item_text(c, &map.borrow())).collect();
-    let list = TreeCtrl::builder(&dlg)
-        .with_size(Size::new(520, 300))
-        .with_style(TreeCtrlStyle::HasButtons | TreeCtrlStyle::LinesAtRoot | TreeCtrlStyle::HideRoot)
-        .build();
-    list.set_accessibility_label("Commands");
-    // A branch per category, in order of first appearance; each command's
-    // item carries its index into `cmds`, which is how it's found again.
-    let tree_root = list.add_root("Commands", None, None).expect("tree root");
-    let mut branches: Vec<(&str, TreeItemId)> = Vec::new();
-    let mut items: Vec<Option<TreeItemId>> = Vec::with_capacity(cmds.len());
-    for (i, c) in cmds.iter().enumerate() {
-        let branch = match branches.iter().find(|(cat, _)| *cat == c.category) {
-            Some((_, b)) => b.clone(),
-            None => {
-                let b = list.append_item(&tree_root, c.category, None, None).expect("category branch");
-                branches.push((c.category, b.clone()));
-                b
-            }
-        };
-        items.push(list.append_item_with_data(&branch, &texts[i], i, None, None));
-    }
-    list.sort_children(&tree_root);
-    for (_, b) in &branches {
-        list.sort_children(b);
-    }
-    let items = Rc::new(items);
+    let list = CommandTree::new(&dlg, &groups(&cmds), &texts);
     // The text currently shown for each command, in `cmds` order.
     let shown: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(texts));
     let selected_cmd = {
-        let cmds = cmds.clone();
-        move || -> Option<Command> {
-            let item = list.get_selection()?;
-            let data = list.get_custom_data_direct(&item)?;
-            let i = *data.downcast_ref::<usize>()?;
-            cmds.get(i).cloned()
-        }
+        let (cmds, list) = (cmds.clone(), list.clone());
+        move || -> Option<Command> { cmds.get(list.selected()?).cloned() }
     };
-    root.add(&list, 1, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right, 8);
+    list.add_to(&root);
 
     labelled(&dlg, &root, "Shortcuts for this command");
     let keys = ListBox::builder(&dlg).with_size(Size::new(520, 70)).build();
@@ -150,8 +249,8 @@ pub fn show() {
 
     // Refill the command texts and the selected command's shortcut list.
     let refresh = {
-        let (cmds, map, shown, selected_cmd, items) =
-            (cmds.clone(), map.clone(), shown.clone(), selected_cmd.clone(), items.clone());
+        let (cmds, map, shown, selected_cmd, list) =
+            (cmds.clone(), map.clone(), shown.clone(), selected_cmd.clone(), list.clone());
         move || {
             let m = map.borrow();
             for (i, c) in cmds.iter().enumerate() {
@@ -160,9 +259,7 @@ pub fn show() {
                     continue;
                 }
                 // The name leads the text, so the item keeps its place.
-                if let Some(item) = &items[i] {
-                    list.set_item_text(item, &t);
-                }
+                list.set_text(i, &t);
                 shown.borrow_mut()[i] = t;
             }
             keys.clear();
@@ -178,10 +275,11 @@ pub fn show() {
     };
     {
         let r = refresh.clone();
-        list.on_selection_changed(move |_| r());
+        list.on_selection_changed(move || r());
     }
     {
-        let (cmds, map, r, selected_cmd) = (cmds.clone(), map.clone(), refresh.clone(), selected_cmd.clone());
+        let (cmds, map, r, selected_cmd, list) =
+            (cmds.clone(), map.clone(), refresh.clone(), selected_cmd.clone(), list.clone());
         add.on_click(move |_| {
             let Some(c) = selected_cmd() else {
                 with(|s| s.say("Choose a command first (not a category)"));
@@ -203,7 +301,7 @@ pub fn show() {
             map.borrow_mut().add(&c.id, combo);
             r();
             with(|s| s.say(&format!("{} added for {}", combo.spoken(), c.name)));
-            list.set_focus();
+            list.focus();
         });
     }
     {
@@ -239,11 +337,9 @@ pub fn show() {
     }
 
     // Categories start collapsed; start on the first one.
-    if let Some((first_branch, _)) = list.get_first_child(&tree_root) {
-        list.select_item(&first_branch);
-    }
+    list.select_first();
     refresh();
-    list.set_focus();
+    list.focus();
     let accepted = dlg.show_modal() == ID_OK;
     dlg.destroy();
     if !accepted {
