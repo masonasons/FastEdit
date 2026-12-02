@@ -11,5 +11,5 @@ pub mod time;
 
 pub use audio::{Audio, AudioBuilder};
 pub use channels::{ChannelMask, channel_name};
-pub use document::{Document, MixOptions, Selection};
+pub use document::{Document, Duck, MixOptions, Selection};
 pub use progress::{Cancelled, Progress};

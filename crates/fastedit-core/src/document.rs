@@ -455,7 +455,7 @@ impl Document {
     /// Mix into the existing audio starting at the cursor, at full volume.
     pub fn mix_paste(&mut self, clip: &Audio, gain: f32) {
         let at = self.cursor;
-        self.mix("Mix", clip, MixOptions { at, gain, original_gain: 1.0, fit_len: None });
+        self.mix("Mix", clip, MixOptions { at, gain, ..MixOptions::default() });
     }
 
     /// What mixing `clip` would produce: the document range it changes
@@ -475,12 +475,14 @@ impl Document {
                 dst.extend_from_slice(src);
             }
         });
-        // The original's volume under the mix, in the selected channels.
-        if opts.original_gain != 1.0 {
+        // The original's volume under the mix, in the selected channels:
+        // a fixed level, times the ducking where the clipboard is loud.
+        let duck = opts.duck.map(|d| duck_gains(&clip, opts.gain, d, self.rate()));
+        if opts.original_gain != 1.0 || duck.is_some() {
             let mask = self.channel_mask();
             for (_, m) in mixed.iter_mut().enumerate().filter(|(c, _)| mask.contains(*c)) {
-                for s in m.iter_mut() {
-                    *s *= opts.original_gain;
+                for (i, s) in m.iter_mut().enumerate() {
+                    *s *= opts.original_gain * duck.as_ref().map_or(1.0, |g| g[i]);
                 }
             }
         }
@@ -561,8 +563,57 @@ pub struct MixOptions {
     /// Linear gain for the original audio where the clipboard is mixed in
     /// (1 leaves it as it is).
     pub original_gain: f32,
+    /// Lower the original wherever the clipboard is loud.
+    pub duck: Option<Duck>,
     /// Trim or loop the clipboard to exactly this many frames.
     pub fit_len: Option<usize>,
+}
+
+impl Default for MixOptions {
+    /// At the start, full volume, nothing else.
+    fn default() -> Self {
+        MixOptions { at: 0, gain: 1.0, original_gain: 1.0, duck: None, fit_len: None }
+    }
+}
+
+/// Ducking for Edit > Mix: where the clipboard (at its mix volume) is above
+/// `threshold`, the original under it drops to `depth`, smoothly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Duck {
+    /// Clipboard level (linear peak) that starts the ducking.
+    pub threshold: f32,
+    /// Linear gain for the ducked original (e.g. 0.25 for 12 dB down).
+    pub depth: f32,
+}
+
+/// How fast the original goes down when the clipboard gets loud, and back
+/// up after it goes quiet (seconds, 63% of the way).
+const DUCK_ATTACK: f32 = 0.01;
+const DUCK_RELEASE: f32 = 0.3;
+/// The clipboard has to stay quiet this long before the original comes
+/// back up, so ducking doesn't pump between words.
+const DUCK_HOLD: f32 = 0.15;
+
+/// The original's gain for each frame of `clip`.
+fn duck_gains(clip: &Audio, gain: f32, duck: Duck, rate: u32) -> Vec<f32> {
+    let rate = rate.max(1) as f32;
+    let coef = |secs: f32| 1.0 - (-1.0 / (secs * rate)).exp();
+    let (down, up) = (coef(DUCK_ATTACK), coef(DUCK_RELEASE));
+    let hold = (DUCK_HOLD * rate) as usize;
+    let depth = duck.depth.clamp(0.0, 1.0);
+    let mut out = Vec::with_capacity(clip.len());
+    let (mut g, mut quiet_for) = (1.0f32, usize::MAX);
+    clip.for_each_chunk(0..clip.len(), |_, c| {
+        let n = c.first().map_or(0, |ch| ch.len());
+        for i in 0..n {
+            let level = c.iter().map(|ch| (ch[i] * gain).abs()).fold(0.0f32, f32::max);
+            quiet_for = if level >= duck.threshold { 0 } else { quiet_for.saturating_add(1) };
+            let target = if quiet_for <= hold { depth } else { 1.0 };
+            g += (target - g) * if target < g { down } else { up };
+            out.push(g);
+        }
+    });
+    out
 }
 
 /// `clip` trimmed, or looped end to end, to exactly `n` frames.
@@ -597,7 +648,7 @@ mod tests {
     fn mix_adds_at_position_with_gain_and_grows_past_end() {
         let mut d = Document::new(ramp(1000, 100, 0.25), None);
         let clip = ramp(1000, 30, 0.5);
-        d.mix("Mix", &clip, MixOptions { at: 80, gain: 0.5, original_gain: 1.0, fit_len: None });
+        d.mix("Mix", &clip, MixOptions { at: 80, gain: 0.5, original_gain: 1.0, duck: None, fit_len: None });
         assert_eq!(d.len(), 110);
         assert!((d.audio().sample(0, 79) - 0.25).abs() < 1e-6);
         assert!((d.audio().sample(0, 85) - 0.5).abs() < 1e-6, "{}", d.audio().sample(0, 85));
@@ -639,7 +690,7 @@ mod tests {
     #[test]
     fn mix_inverted_cancels_identical_audio() {
         let mut d = Document::new(ramp(1000, 100, 0.3), None);
-        d.mix("Mix", &ramp(1000, 100, 0.3), MixOptions { at: 0, gain: -1.0, original_gain: 1.0, fit_len: None });
+        d.mix("Mix", &ramp(1000, 100, 0.3), MixOptions { at: 0, gain: -1.0, original_gain: 1.0, duck: None, fit_len: None });
         assert!((0..100).all(|i| d.audio().sample(0, i).abs() < 1e-6));
     }
 
@@ -651,7 +702,7 @@ mod tests {
         assert_eq!(got, vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0]);
         assert_eq!(fit_length(&short, 2).len(), 2);
         let mut d = Document::new(ramp(1000, 100, 0.0), None);
-        d.mix("Mix", &ramp(1000, 10, 0.1), MixOptions { at: 20, gain: 1.0, original_gain: 1.0, fit_len: Some(50) });
+        d.mix("Mix", &ramp(1000, 10, 0.1), MixOptions { at: 20, gain: 1.0, original_gain: 1.0, duck: None, fit_len: Some(50) });
         assert_eq!(d.len(), 100);
         assert_eq!(d.selection().range(), 20..70);
         assert!((d.audio().sample(0, 65) - 0.1).abs() < 1e-6);
@@ -662,7 +713,7 @@ mod tests {
     fn mix_conforms_rate_and_channels() {
         let mut d = Document::new(ramp(2000, 100, 0.0), None);
         let mono_half_rate = Audio::from_planar(1000, vec![vec![0.5; 10]]);
-        d.mix("Mix", &mono_half_rate, MixOptions { at: 0, gain: 1.0, original_gain: 1.0, fit_len: None });
+        d.mix("Mix", &mono_half_rate, MixOptions { at: 0, gain: 1.0, original_gain: 1.0, duck: None, fit_len: None });
         assert_eq!(d.selection().len(), 20);
         assert_eq!(d.audio().channels(), 2);
     }
@@ -849,7 +900,7 @@ mod tests {
         right_only(&mut d);
         let clip = Audio::from_planar(1000, vec![vec![1000.0; 2]]);
         // The original at half volume under the mix, in the right only.
-        d.mix("Mix", &clip, MixOptions { at: 0, gain: 1.0, original_gain: 0.5, fit_len: None });
+        d.mix("Mix", &clip, MixOptions { at: 0, gain: 1.0, original_gain: 0.5, duck: None, fit_len: None });
         assert_eq!((chan(&d, 0)[0], chan(&d, 1)[0], chan(&d, 1)[1]), (0.0, 1050.0, 1050.5));
         assert_eq!(chan(&d, 1)[2], 102.0, "past the mix the original is untouched");
         d.set_cursor(0);
@@ -862,6 +913,53 @@ mod tests {
         assert_eq!(d.len(), 12);
         assert_eq!(chan(&d, 1)[..3], [102.0, 103.0, 0.0]);
         assert_eq!(chan(&d, 0)[..2], [0.0, 1.0]);
+    }
+
+    #[test]
+    fn ducking_lowers_the_original_only_under_loud_clipboard() {
+        // 2 s of steady 0.5 at 1 kHz; the clipboard is silent for 1 s, then
+        // 0.2 for 1 s.
+        let rate = 1000;
+        let mut d = Document::new(ramp(rate, 2000, 0.5), None);
+        let mut c = vec![0.0f32; 1000];
+        c.extend(std::iter::repeat_n(0.2f32, 1000));
+        let clip = Audio::from_planar(rate, vec![c.clone(), c]);
+        // Above -20 dB (0.1), duck by 12 dB (×0.25).
+        let duck = Duck { threshold: 0.1, depth: 0.25 };
+        let (_, mixed) = d.mix_result(&clip, MixOptions { duck: Some(duck), ..MixOptions::default() });
+        // Quiet part: the original untouched.
+        assert!((mixed.sample(0, 500) - 0.5).abs() < 1e-6);
+        // Loud part, once settled: 0.5 × 0.25 + 0.2.
+        assert!((mixed.sample(0, 1500) - (0.125 + 0.2)).abs() < 1e-3, "{}", mixed.sample(0, 1500));
+        // It goes down smoothly, not in one step.
+        let first = mixed.sample(0, 1000) - 0.2;
+        assert!(first > 0.4, "{first}");
+        // Without ducking nothing changes under the loud part.
+        let (_, plain) = d.mix_result(&clip, MixOptions::default());
+        assert!((plain.sample(0, 1500) - 0.7).abs() < 1e-6);
+        // Only selected channels duck.
+        d.set_channel_mask(ChannelMask::only(1));
+        let (_, one) = d.mix_result(&clip, MixOptions { duck: Some(duck), ..MixOptions::default() });
+        assert!((one.sample(0, 1500) - 0.5).abs() < 1e-6, "left untouched");
+        assert!((one.sample(1, 1500) - 0.325).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ducking_holds_through_short_gaps_then_recovers() {
+        let rate = 1000;
+        let d = Document::new(ramp(rate, 3000, 0.5), None);
+        // Loud, a 50 ms gap, loud again, then 2 s quiet.
+        let mut c = vec![0.3f32; 500];
+        c.extend(std::iter::repeat_n(0.0f32, 50));
+        c.extend(std::iter::repeat_n(0.3f32, 450));
+        c.extend(std::iter::repeat_n(0.0f32, 2000));
+        let clip = Audio::from_planar(rate, vec![c]);
+        let opts = MixOptions { duck: Some(Duck { threshold: 0.1, depth: 0.25 }), ..MixOptions::default() };
+        let (_, m) = d.mix_result(&clip, opts);
+        // Still ducked inside the short gap.
+        assert!(m.sample(0, 540) < 0.2, "{}", m.sample(0, 540));
+        // Back up long after the clipboard stops.
+        assert!((m.sample(0, 2900) - 0.5).abs() < 0.01, "{}", m.sample(0, 2900));
     }
 
     #[test]

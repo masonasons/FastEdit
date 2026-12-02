@@ -19,6 +19,7 @@ mod keymap;
 mod keymap_dialog;
 mod keys;
 mod number;
+mod presets;
 mod progress;
 mod settings;
 mod state;

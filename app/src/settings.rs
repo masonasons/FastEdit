@@ -149,6 +149,8 @@ pub struct Settings {
     pub seek_audio_mode: SeekAudio,
     /// How long that audio lasts.
     pub seek_audio_ms: u32,
+    /// Effect dialogs open with the settings last used (off: defaults).
+    pub remember_effect_settings: bool,
 }
 
 /// What moving while stopped lets you hear (when `seek_audio` is on).
@@ -213,11 +215,13 @@ impl Default for Settings {
             seek_audio_markers: false,
             seek_audio_mode: SeekAudio::Snippet,
             seek_audio_ms: 150,
+            remember_effect_settings: true,
         }
     }
 }
 
-fn config_dir() -> Option<PathBuf> {
+/// FastEdit's folder for settings, shortcuts and presets.
+pub fn config_dir() -> Option<PathBuf> {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     if cfg!(windows) {
         env("APPDATA").map(|p| p.join("FastEdit"))
@@ -285,6 +289,7 @@ impl Settings {
                 }
                 "seek_audio" => s.seek_audio = v == "true",
                 "seek_audio_markers" => s.seek_audio_markers = v == "true",
+                "remember_effect_settings" => s.remember_effect_settings = v == "true",
                 "seek_audio_mode" => {
                     s.seek_audio_mode = SeekAudio::ALL.into_iter().find(|m| m.key() == v).unwrap_or_default();
                 }
@@ -308,7 +313,8 @@ impl Settings {
              speech = {}\nspeech_backend = {}\nspeak_while_seeking = {}\nspeak_on_stop = {}\nspeak_marker_nudge = {}\nspeak_on_pause = {}\nspeak_speed = {}\ntime_format = {tf}\n\
              undo_limit = {}\nsave_format = {wf}\ndefault_zoom = {}\n\
              check_updates = {}\nupdate_channel = {}\n\
-             channel_playback = {}\nseek_audio = {}\nseek_audio_markers = {}\nseek_audio_mode = {}\nseek_audio_ms = {}\n",
+             channel_playback = {}\nseek_audio = {}\nseek_audio_markers = {}\nseek_audio_mode = {}\nseek_audio_ms = {}\n\
+             remember_effect_settings = {}\n",
             self.play[0].key(),
             self.play[1].key(),
             self.play[2].key(),
@@ -335,6 +341,7 @@ impl Settings {
             self.seek_audio_markers,
             self.seek_audio_mode.key(),
             self.seek_audio_ms,
+            self.remember_effect_settings,
         );
         std::fs::write(path, text)
     }
@@ -525,6 +532,8 @@ pub fn show() {
         p.choice("Default save format", &fmt_labels, SaveFormat::ALL.iter().position(|f| *f == cur.save_format).unwrap_or(1));
     let zoom_labels = strings(ZOOM_LEVELS.iter().map(|z| time::describe_step(*z)));
     let zoom = p.choice("Starting zoom step", &zoom_labels, cur.default_zoom);
+    let remember_fx =
+        p.checkbox("Effects open with the settings you last used (otherwise their defaults)", cur.remember_effect_settings);
     p.finish();
 
     // --- Updates
@@ -585,6 +594,7 @@ pub fn show() {
             seek_audio_markers: seek_markers.is_checked(),
             seek_audio_mode: SeekAudio::ALL[sel(&seek_mode)],
             seek_audio_ms: (seek_ms.value().round() as u32).clamp(SEEK_MS.0, SEEK_MS.1),
+            remember_effect_settings: remember_fx.is_checked(),
         };
         dlg.destroy();
         with(|s| s.apply_settings(new));

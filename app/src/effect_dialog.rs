@@ -16,8 +16,9 @@ use crate::generate::{NEW_CHANNELS, NEW_RATE, Placement};
 use crate::state::with;
 
 thread_local! {
-    /// Last values used per effect, so dialogs reopen where you left them.
-    static LAST: RefCell<HashMap<&'static str, Vec<f32>>> = RefCell::new(HashMap::new());
+    /// Last values used per effect (kept in effects.ini), so dialogs reopen
+    /// where you left them. Loaded on first use.
+    static LAST: RefCell<Option<HashMap<String, Vec<f32>>>> = const { RefCell::new(None) };
     /// Last generator length (seconds), shared by all generators.
     static GEN_SECONDS: std::cell::Cell<f64> = const { std::cell::Cell::new(2.0) };
     /// The last effect applied, with its settings (Repeat / Reopen Last Effect).
@@ -49,13 +50,103 @@ pub fn repeat_last() {
 }
 
 /// Reopen Last Effect (Ctrl+Shift+R): the last effect's dialog, with its
-/// last settings.
+/// last settings (whatever "Effects open with the settings you last used"
+/// says: that's the point of this command).
 pub fn reopen_last() {
-    match LAST_APPLIED.with(|l| l.borrow().as_ref().map(|(e, _)| *e)) {
-        Some(effect) => run(effect),
+    match LAST_APPLIED.with(|l| l.borrow().clone()) {
+        Some((effect, values)) => run_with(effect, Some(values)),
         None => {
             with(|s| s.say("No effect used yet"));
         }
+    }
+}
+
+/// The values `effect` was last used with, if any.
+fn last_values(id: &str) -> Option<Vec<f32>> {
+    LAST.with(|l| l.borrow_mut().get_or_insert_with(crate::presets::load_last).get(id).cloned())
+}
+
+/// Remember `values` for `effect` (and save them for next time).
+fn remember(id: &str, values: &[f32]) {
+    LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        let map = l.get_or_insert_with(crate::presets::load_last);
+        map.insert(id.to_string(), values.to_vec());
+        crate::presets::save_last(map);
+    });
+}
+
+/// What an entry in the Preset list is.
+#[derive(Clone)]
+enum PresetEntry {
+    /// "Custom": the values as they are.
+    Custom,
+    /// One of the effect's own presets (index into `presets()`).
+    Builtin(usize),
+    /// One of yours.
+    User(crate::presets::UserPreset),
+}
+
+/// The Preset list's entries: Custom, the built-in presets, then yours.
+fn preset_entries(effect: &'static dyn Effect) -> Vec<(String, PresetEntry)> {
+    let builtins = effect.presets();
+    let mut out = vec![("Custom".to_string(), PresetEntry::Custom)];
+    out.extend(builtins.iter().enumerate().map(|(i, p)| (p.name.to_string(), PresetEntry::Builtin(i))));
+    for p in crate::presets::list(effect) {
+        // Yours are marked when they share a built-in's name.
+        let label = if builtins.iter().any(|b| b.name.eq_ignore_ascii_case(&p.name)) {
+            format!("{} (yours)", p.name)
+        } else {
+            p.name.clone()
+        };
+        out.push((label, PresetEntry::User(p)));
+    }
+    out
+}
+
+fn entry_values(effect: &'static dyn Effect, e: &PresetEntry) -> Option<Vec<f32>> {
+    match e {
+        PresetEntry::Custom => None,
+        PresetEntry::Builtin(i) => effect.presets().get(*i).map(|p| p.values.to_vec()),
+        PresetEntry::User(p) => Some(p.values.clone()),
+    }
+}
+
+/// Close enough to be the same settings (controls round to their
+/// display precision).
+fn same_values(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0))
+}
+
+/// Select the item reading `text` in a (sorted) list.
+fn select_text(list: ListBox, text: &str) {
+    if let Some(i) = (0..list.get_count()).find(|&i| list.get_string(i).as_deref() == Some(text)) {
+        list.set_selection(i, true);
+    }
+}
+
+/// The preset entry selected in the (sorted) list, found by its text.
+fn selected_entry(list: ListBox, entries: &[(String, PresetEntry)]) -> Option<PresetEntry> {
+    let text = list.get_string_selection()?;
+    entries.iter().find(|(n, _)| *n == text).map(|e| e.1.clone())
+}
+
+/// Ask for a new preset's name. None if cancelled.
+fn ask_preset_name(parent: &Dialog) -> Option<String> {
+    let form = Form::new(parent, "Add Preset");
+    let name = form.text("Preset name", "");
+    form.finish_layout(&[]);
+    name.set_focus();
+    loop {
+        if !form.show() {
+            return None;
+        }
+        let n = name.get_value().trim().to_string();
+        if !n.is_empty() {
+            return Some(n);
+        }
+        with(|s| s.say("Type a name for the preset"));
+        name.set_focus();
     }
 }
 
@@ -107,6 +198,13 @@ impl Control {
             Control::Toggle(c) => c.show(on),
         }
     }
+    fn focus(&self) {
+        match self {
+            Control::Number(s) => s.set_focus(),
+            Control::Choice(c) => c.set_focus(),
+            Control::Toggle(c) => c.set_focus(),
+        }
+    }
     fn set(&self, v: f32) {
         match self {
             Control::Number(s) => s.set_value(v as f64),
@@ -117,6 +215,11 @@ impl Control {
 }
 
 pub fn run(effect: &'static dyn Effect) {
+    run_with(effect, None);
+}
+
+/// The effect's dialog (opening with `initial` if given), then apply.
+fn run_with(effect: &'static dyn Effect, initial: Option<Vec<f32>>) {
     let Some(Some((frame, audio, range))) = with(|s| {
         if !s.need_doc() {
             return None;
@@ -134,7 +237,7 @@ pub fn run(effect: &'static dyn Effect) {
     let values = if effect.params().is_empty() {
         Vec::new()
     } else {
-        match show(frame, effect, Target::Effect { audio: &audio, range: range.clone() }) {
+        match show(frame, effect, Target::Effect { audio: &audio, range: range.clone() }, initial) {
             Some((v, _)) => v,
             None => {
                 with(|s| s.say("Cancelled"));
@@ -156,7 +259,7 @@ pub fn run_generator(g: &'static dyn Effect) {
     }) else {
         return;
     };
-    let Some((values, Some(choice))) = show(frame, g, Target::Generator { rate, channels, has_doc, has_sel }) else {
+    let Some((values, Some(choice))) = show(frame, g, Target::Generator { rate, channels, has_doc, has_sel }, None) else {
         with(|s| s.say("Cancelled"));
         return;
     };
@@ -193,30 +296,20 @@ fn apply(effect: &'static dyn Effect, values: &[f32], audio: &Audio, range: Rang
     });
 }
 
-/// Index of the preset whose values match `vals` (within rounding).
-fn matching_preset(presets: &[fastedit_dsp::Preset], vals: &[f32]) -> Option<usize> {
-    presets.iter().position(|p| {
-        p.values.len() == vals.len()
-            && p.values.iter().zip(vals).all(|(a, b)| (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0))
-    })
-}
-
-fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Vec<f32>, Option<GenChoice>)> {
+fn show(
+    frame: Frame,
+    effect: &'static dyn Effect,
+    target: Target,
+    initial: Option<Vec<f32>>,
+) -> Option<(Vec<f32>, Option<GenChoice>)> {
     let specs = effect.params();
-    let initial = LAST
-        .with(|l| l.borrow().get(effect.id()).cloned())
+    let remembered = with(|s| s.settings.remember_effect_settings).unwrap_or(true);
+    let initial = initial
+        .or_else(|| remembered.then(|| last_values(effect.id())).flatten())
         .filter(|v| v.len() == specs.len())
         .unwrap_or_else(|| effect.defaults());
 
     let form = Form::new(&frame, &effect.plain_name());
-    // Preset list first: picking one fills in the controls below it.
-    let presets = effect.presets();
-    let preset_choice = (!presets.is_empty()).then(|| {
-        let mut names = vec!["Custom"];
-        names.extend(presets.iter().map(|p| p.name));
-        let current = matching_preset(presets, &initial).map_or(0, |i| i + 1);
-        form.choice("Preset", &names, current)
-    });
     let mut labels: Vec<Option<StaticText>> = Vec::new();
     let controls: Vec<Control> = specs
         .iter()
@@ -252,6 +345,28 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
         }
         _ => None,
     };
+
+    // Presets after the settings, with Add and Remove right after the list:
+    // Custom, the built-in ones and yours, sorted (type to jump). Picking one
+    // fills in the settings. Entries are found by their text, since sorting
+    // moves them.
+    let entries: Rc<RefCell<Vec<(String, PresetEntry)>>> = Rc::new(RefCell::new(preset_entries(effect)));
+    let preset_choice = (!specs.is_empty()).then(|| {
+        let e = entries.borrow();
+        let names: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+        let list = form.sorted_list("Presets", &names);
+        let current = e
+            .iter()
+            .find(|(_, x)| entry_values(effect, x).is_some_and(|v| same_values(&v, &initial)))
+            .map_or("Custom", |(n, _)| n.as_str());
+        select_text(list, current);
+        list
+    });
+    let add_btn = preset_choice.map(|_| Button::builder(&form.dlg).with_label("A&dd Preset...").build());
+    let remove_btn = preset_choice.map(|_| Button::builder(&form.dlg).with_label("Remo&ve Preset").build());
+    if let (Some(a), Some(r)) = (add_btn, remove_btn) {
+        form.button_row(&[a, r]);
+    }
 
     let previewable = true;
     let preview_btn = Button::builder(&form.dlg).with_label("&Preview (F4)").build();
@@ -447,20 +562,110 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
 
     // Values as read back right after a preset was applied (controls round
     // to their display precision), so hand edits can be told apart.
-    let applied: Rc<RefCell<Option<Vec<f32>>>> =
-        Rc::new(RefCell::new(preset_choice.filter(|c| c.get_selection().unwrap_or(0) > 0).map(|_| read())));
+    let applied: Rc<RefCell<Option<Vec<f32>>>> = Rc::new(RefCell::new(
+        preset_choice
+            .and_then(|l| selected_entry(l, &entries.borrow()))
+            .filter(|e| !matches!(e, PresetEntry::Custom))
+            .map(|_| read()),
+    ));
     if let Some(pc) = preset_choice {
-        let (controls, read, applied) = (controls.clone(), read.clone(), applied.clone());
+        let (controls, read, applied, entries) = (controls.clone(), read.clone(), applied.clone(), entries.clone());
         pc.on_selection_changed(move |_| {
-            let Some(i) = pc.get_selection().and_then(|i| (i as usize).checked_sub(1)) else {
+            let entry = selected_entry(pc, &entries.borrow());
+            let Some(values) = entry.and_then(|e| entry_values(effect, &e)) else {
                 *applied.borrow_mut() = None;
                 return;
             };
-            let Some(p) = presets.get(i) else { return };
-            for (c, &v) in controls.iter().zip(p.values) {
+            for (c, &v) in controls.iter().zip(&values) {
                 c.set(v);
             }
             *applied.borrow_mut() = Some(read());
+        });
+    }
+    // Refill the Preset list (after adding or removing one), selecting the
+    // entry `select` picks.
+    let refill = {
+        let entries = entries.clone();
+        move |pc: ListBox, select: &dyn Fn(&PresetEntry) -> bool| {
+            let fresh = preset_entries(effect);
+            let names: Vec<&str> = fresh.iter().map(|(n, _)| n.as_str()).collect();
+            pc.set_items(&names);
+            let pick = fresh.iter().find(|(_, e)| select(e)).map_or("Custom", |(n, _)| n.as_str());
+            select_text(pc, pick);
+            drop(names);
+            *entries.borrow_mut() = fresh;
+        }
+    };
+    if let (Some(pc), Some(add)) = (preset_choice, add_btn) {
+        let (read, applied, refill, entries) = (read.clone(), applied.clone(), refill.clone(), entries.clone());
+        let dlg = form.dlg;
+        add.on_click(move |_| {
+            let Some(name) = ask_preset_name(&dlg) else { return };
+            let exists = entries
+                .borrow()
+                .iter()
+                .any(|(_, e)| matches!(e, PresetEntry::User(p) if crate::presets::file_stem(&p.name).eq_ignore_ascii_case(&crate::presets::file_stem(&name))));
+            if exists {
+                let msg = format!("You already have a preset called {name}. Replace it?");
+                let r = MessageDialog::builder(&dlg, &msg, "Add Preset")
+                    .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::IconQuestion)
+                    .build()
+                    .show_modal();
+                if r != ID_YES {
+                    pc.set_focus();
+                    return;
+                }
+            }
+            let vals = read();
+            match crate::presets::save(effect, &name, &vals) {
+                Ok(path) => {
+                    refill(pc, &|e| matches!(e, PresetEntry::User(p) if p.path == path));
+                    *applied.borrow_mut() = Some(read());
+                    with(|s| s.say(&format!("Preset {name} saved")));
+                }
+                Err(e) => {
+                    with(|s| s.say(&format!("Could not save the preset: {e}")));
+                }
+            }
+            pc.set_focus();
+        });
+    }
+    if let (Some(pc), Some(remove)) = (preset_choice, remove_btn) {
+        let (applied, refill, entries) = (applied.clone(), refill.clone(), entries.clone());
+        let dlg = form.dlg;
+        remove.on_click(move |_| {
+            let entry = selected_entry(pc, &entries.borrow());
+            let p = match entry {
+                Some(PresetEntry::User(p)) => p,
+                Some(PresetEntry::Builtin(_)) => {
+                    with(|s| s.say("Built-in presets can't be removed; choose one of yours"));
+                    return;
+                }
+                _ => {
+                    with(|s| s.say("Choose one of your presets in the Presets list first"));
+                    return;
+                }
+            };
+            let msg = format!("Remove the preset {}?", p.name);
+            let r = MessageDialog::builder(&dlg, &msg, "Remove Preset")
+                .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::IconQuestion)
+                .build()
+                .show_modal();
+            if r != ID_YES {
+                pc.set_focus();
+                return;
+            }
+            match std::fs::remove_file(&p.path) {
+                Ok(()) => {
+                    refill(pc, &|e| matches!(e, PresetEntry::Custom));
+                    *applied.borrow_mut() = None;
+                    with(|s| s.say(&format!("Preset {} removed", p.name)));
+                }
+                Err(e) => {
+                    with(|s| s.say(&format!("Could not remove the preset: {e}")));
+                }
+            }
+            pc.set_focus();
         });
     }
 
@@ -498,7 +703,7 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
                     let edited = applied.borrow().as_ref().is_some_and(|a| *a != vals);
                     if edited {
                         *applied.borrow_mut() = None;
-                        pc.set_selection(0);
+                        select_text(pc, "Custom");
                     }
                 }
                 with(|s| {
@@ -512,10 +717,9 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
     }
     timer.start(30, false);
 
-    if let Some(pc) = preset_choice {
-        pc.set_focus();
-    } else if let Some(Control::Number(first)) = controls.first() {
-        first.set_focus();
+    // Focus starts on the first setting; the presets come later in Tab order.
+    if let Some(first) = controls.first() {
+        first.focus();
     }
     let ok = form.show();
     timer.stop();
@@ -534,7 +738,7 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
     if !ok {
         return None;
     }
-    LAST.with(|l| l.borrow_mut().insert(effect.id(), vals.clone()));
+    remember(effect.id(), &vals);
     let generator = length.map(|len| {
         let seconds = len.value();
         GEN_SECONDS.with(|c| c.set(seconds));

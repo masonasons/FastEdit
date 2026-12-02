@@ -90,6 +90,28 @@ impl Form {
         n
     }
 
+    /// A sorted list box (type several letters to jump, as in the Keyboard
+    /// Shortcuts list), `items` in any order.
+    pub fn sorted_list(&self, label: &str, items: &[&str]) -> ListBox {
+        self.label(label);
+        let l = ListBox::builder(&self.dlg).with_style(ListBoxStyle::Sort).with_size(Size::new(300, 110)).build();
+        l.set_items(items);
+        l.set_accessibility_label(label);
+        self.grid.add(&l, 1, SizerFlag::Expand, 0);
+        l
+    }
+
+    /// A row of buttons in the form, under the control before them.
+    pub fn button_row(&self, buttons: &[Button]) {
+        self.grid.add_spacer(0);
+        *self.last_label.borrow_mut() = None;
+        let row = BoxSizer::builder(Orientation::Horizontal).build();
+        for b in buttons {
+            row.add(b, 0, SizerFlag::Right, 8);
+        }
+        self.grid.add_sizer(&row, 1, SizerFlag::Expand, 0);
+    }
+
     pub fn checkbox(&self, label: &str, value: bool) -> CheckBox {
         // Checkboxes carry their own label; keep the two-column grid aligned.
         self.grid.add_spacer(0);
@@ -365,6 +387,10 @@ struct MixSettings {
     volume_db: f64,
     /// The original audio's volume under the mix.
     original_db: f64,
+    /// Lower the original where the clipboard is louder than the threshold.
+    duck: bool,
+    duck_threshold_db: f64,
+    duck_by_db: f64,
     invert: bool,
     fit: bool,
 }
@@ -376,6 +402,9 @@ thread_local! {
             offset_secs: 0.0,
             volume_db: 0.0,
             original_db: 0.0,
+            duck: false,
+            duck_threshold_db: -30.0,
+            duck_by_db: 12.0,
             invert: false,
             fit: false,
         })
@@ -409,6 +438,17 @@ pub fn mix() {
     let volume = form.number_limited("Clipboard volume (dB)", -60.0, 12.0, (-120.0, 24.0), last.volume_db, 0.5, 1);
     let original =
         form.number_limited("Original audio volume (dB)", -60.0, 12.0, (-120.0, 24.0), last.original_db, 0.5, 1);
+    let duck = form.checkbox("Duck the original audio while the clipboard plays", last.duck);
+    let duck_threshold = form.number_limited(
+        "Duck when the clipboard is louder than (dB)",
+        -60.0,
+        0.0,
+        (-120.0, 0.0),
+        last.duck_threshold_db,
+        1.0,
+        1,
+    );
+    let duck_by = form.number_limited("Duck by (dB)", 0.0, 60.0, (0.0, 120.0), last.duck_by_db, 1.0, 1);
     let invert = form.checkbox("Invert the clipboard", last.invert);
     let fit = has_sel.then(|| form.checkbox("Trim or loop the clipboard to fit the selection", last.fit));
     let preview_btn = Button::builder(&form.dlg).with_label("&Preview (F4)").build();
@@ -417,11 +457,15 @@ pub fn mix() {
 
     let read = {
         let (offset, volume, original) = (offset.clone(), volume.clone(), original.clone());
+        let (duck_threshold, duck_by) = (duck_threshold.clone(), duck_by.clone());
         move || MixSettings {
             at_start_marker: at.get_selection() == Some(1),
             offset_secs: offset.value(),
             volume_db: volume.value(),
             original_db: original.value(),
+            duck: duck.is_checked(),
+            duck_threshold_db: duck_threshold.value(),
+            duck_by_db: duck_by.value(),
             invert: invert.is_checked(),
             fit: fit.is_some_and(|c| c.is_checked()),
         }
@@ -436,7 +480,11 @@ pub fn mix() {
         // Fit to the rest of the selection after the start point.
         let fit_len = (m.fit && !sel.is_empty()).then(|| sel.end.saturating_sub(at)).filter(|n| *n > 0);
         let original_gain = fastedit_dsp::db_to_gain(m.original_db as f32);
-        fastedit_core::MixOptions { at, gain, original_gain, fit_len }
+        let duck = m.duck.then(|| fastedit_core::Duck {
+            threshold: fastedit_dsp::db_to_gain(m.duck_threshold_db as f32),
+            depth: fastedit_dsp::db_to_gain(-m.duck_by_db as f32),
+        });
+        fastedit_core::MixOptions { at, gain, original_gain, duck, fit_len }
     };
 
     let preview = {

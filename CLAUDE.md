@@ -159,6 +159,19 @@ checked).
   randomise live changes across them.
 - `presets()`: each preset holds one value per param, in `params()` order. The
   dialog shows a Preset list first; editing a value by hand flips it to Custom.
+- **Your presets** (`app/src/presets.rs`, tested): Add Preset / Remove
+  Preset in every effect and generator dialog. One text file each,
+  `<config>/Presets/<effect id>/<name>.fepreset` (`effect =`, `name =`, then
+  `param id = value`), so they can be shared; any `.fepreset` under
+  `Presets` (one folder deep) is offered to the effect it names. The
+  Presets list is a sorted list box (multi-letter type-ahead, like the
+  shortcuts list) placed after the settings, with Add / Remove right after
+  it; entries are matched by text, not position ("(yours)" if a name
+  clashes with a built-in). Focus opens on the first setting.
+- Last-used values persist in `<config>/effects.ini` (`effect.param =
+  value`). Settings > Editing "Effects open with the settings you last used"
+  (on by default; off = defaults). Reopen Last Effect always uses the last
+  applied values.
 - `ParamSpec::shown_when(fn(&[f32]) -> bool)`: the dialog shows a control
   (and its label) only when that's true for the current values; hidden
   controls are skipped by Tab (e.g. Time's Semitones only in Rate mode).
@@ -174,6 +187,14 @@ checked).
   Signalsmith Default/Cheaper/Custom (block, interval), and for Pitch
   preserve formants, formant shift and tonality limit. Defaults are
   bit-identical to the original output (tested by stored hashes).
+- Doppler (`doppler.rs`, Effect menu D): an accessible replacement for
+  GoldWave's drawn pitch curve (FastPlay has none). Offline. "Passing by"
+  models a source on a straight line (speed km/h, closest distance, when
+  closest as % of the selection, direction, stereo movement, louder when
+  closer; exact emission-time Newton solve, length kept). "Speed change"
+  glides speed (pitch + tempo) from a start to an end % (even / smooth /
+  exponential; length changes). Both read through a band-limited
+  windowed-sinc whose cutoff follows the speed (no aliasing when raised).
 - Trim Silence (`effects.rs`, GoldWave's: Leading/Trailing/Both,
   threshold dB, silence to keep) is an Offline effect shown in the **Edit**
   menu (Ctrl+Backspace) via `effects_menu::ELSEWHERE`. If nothing is above
@@ -325,12 +346,14 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, &Window, Help.
   converts the fields on switching (`dialogs::parse_position` /
   `format_position`, tested).
 - Mix dialog has "Original audio volume (dB)" (`MixOptions::original_gain`,
-  applied under the mixed part, selected channels only).
+  applied under the mixed part, selected channels only) and ducking
+  (`MixOptions::duck`, `Duck { threshold, depth }`): where the clipboard at
+  its mix volume is above the threshold the original drops by "Duck by"
+  dB, 10 ms down, 150 ms hold, 300 ms back up (`duck_gains`, tested).
 
 ## Roadmap / not done
 
 Checking the Linux app with Orca and the macOS app with VoiceOver; Linux
 Text to Speech voices; GPU waveform view for sighted collaborators;
 system clipboard; FastPlay convolution
-and 3D audio (HRTF) ports; noise reduction; recording; Opus saving; effect
-preset saving; a stable (tagged) release for the updater's Stable channel.
+and 3D audio (HRTF) ports; noise reduction; recording; Opus saving; a stable (tagged) release for the updater's Stable channel.
