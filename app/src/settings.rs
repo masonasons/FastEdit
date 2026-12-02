@@ -14,6 +14,10 @@ use wxdragon::prelude::*;
 
 use crate::state::with;
 use crate::updates::Channel;
+use fastedit_engine::ChannelPlayback;
+
+/// Range for the seek audio length, in milliseconds.
+pub const SEEK_MS: (u32, u32) = (20, 2000);
 
 /// What a play key does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +140,47 @@ pub struct Settings {
     /// Look for an update in the background when FastEdit starts.
     pub check_updates: bool,
     pub update_channel: Channel,
+    /// How channels outside the channel selection play.
+    pub channel_playback: ChannelPlayback,
+    /// Hear the audio when moving while stopped (toggled with Slash).
+    pub seek_audio: bool,
+    pub seek_audio_mode: SeekAudio,
+    /// How long that audio lasts.
+    pub seek_audio_ms: u32,
 }
+
+/// What moving while stopped lets you hear (when `seek_audio` is on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeekAudio {
+    /// A short piece starting at the new position.
+    #[default]
+    Snippet,
+    /// The audio you moved across, played quickly (backwards when moving
+    /// back), like scrubbing tape.
+    Scrub,
+}
+
+impl SeekAudio {
+    pub const ALL: [SeekAudio; 2] = [SeekAudio::Snippet, SeekAudio::Scrub];
+    fn key(self) -> &'static str {
+        match self {
+            SeekAudio::Snippet => "snippet",
+            SeekAudio::Scrub => "scrub",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            SeekAudio::Snippet => "A short piece at the new position",
+            SeekAudio::Scrub => "Scrub: the audio you moved across, sped up",
+        }
+    }
+}
+
+const CHANNEL_PLAYBACK: [(ChannelPlayback, &str, &str); 3] = [
+    (ChannelPlayback::All, "all", "Play them as usual"),
+    (ChannelPlayback::MuteUnselected, "mute", "Mute them"),
+    (ChannelPlayback::Solo, "solo", "Play only the selected channels, in every speaker"),
+];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -161,6 +205,10 @@ impl Default for Settings {
             check_updates: true,
             // Only the rolling development build is published so far.
             update_channel: Channel::Development,
+            channel_playback: ChannelPlayback::All,
+            seek_audio: false,
+            seek_audio_mode: SeekAudio::Snippet,
+            seek_audio_ms: 150,
         }
     }
 }
@@ -226,6 +274,16 @@ impl Settings {
                 "default_zoom" => s.default_zoom = v.parse::<usize>().unwrap_or(DEFAULT_ZOOM).min(ZOOM_LEVELS.len() - 1),
                 "check_updates" => s.check_updates = v == "true",
                 "update_channel" => s.update_channel = Channel::from_key(v).unwrap_or_default(),
+                "channel_playback" => {
+                    if let Some(c) = CHANNEL_PLAYBACK.iter().find(|c| c.1 == v) {
+                        s.channel_playback = c.0;
+                    }
+                }
+                "seek_audio" => s.seek_audio = v == "true",
+                "seek_audio_mode" => {
+                    s.seek_audio_mode = SeekAudio::ALL.into_iter().find(|m| m.key() == v).unwrap_or_default();
+                }
+                "seek_audio_ms" => s.seek_audio_ms = v.parse::<u32>().unwrap_or(150).clamp(SEEK_MS.0, SEEK_MS.1),
                 _ => {}
             }
         }
@@ -244,7 +302,8 @@ impl Settings {
              audio_host = {}\naudio_device = {}\nbuffer_ms = {}\n\
              speech = {}\nspeech_backend = {}\nspeak_while_seeking = {}\nspeak_on_stop = {}\nspeak_marker_nudge = {}\nspeak_on_pause = {}\nspeak_speed = {}\ntime_format = {tf}\n\
              undo_limit = {}\nsave_format = {wf}\ndefault_zoom = {}\n\
-             check_updates = {}\nupdate_channel = {}\n",
+             check_updates = {}\nupdate_channel = {}\n\
+             channel_playback = {}\nseek_audio = {}\nseek_audio_mode = {}\nseek_audio_ms = {}\n",
             self.play[0].key(),
             self.play[1].key(),
             self.play[2].key(),
@@ -266,6 +325,10 @@ impl Settings {
             self.default_zoom,
             self.check_updates,
             self.update_channel.key(),
+            CHANNEL_PLAYBACK.iter().find(|c| c.0 == self.channel_playback).map_or("all", |c| c.1),
+            self.seek_audio,
+            self.seek_audio_mode.key(),
+            self.seek_audio_ms,
         );
         std::fs::write(path, text)
     }
@@ -363,6 +426,27 @@ pub fn show() {
         ],
         // The keymap is the truth (Space/Enter can also be set there).
         with(|s| s.keymap.space_stops()).unwrap_or(cur.space_stops) as usize,
+    );
+    let chan_labels = strings(CHANNEL_PLAYBACK.iter().map(|c| c.2));
+    let chan_play = p.choice(
+        "Channels that aren't selected, during playback",
+        &chan_labels,
+        CHANNEL_PLAYBACK.iter().position(|c| c.0 == cur.channel_playback).unwrap_or(0),
+    );
+    let seek_audio = p.checkbox("Hear the audio when moving while stopped", cur.seek_audio);
+    let seek_labels = strings(SeekAudio::ALL.iter().map(|m| m.label()));
+    let seek_mode = p.choice(
+        "When moving while stopped, play",
+        &seek_labels,
+        SeekAudio::ALL.iter().position(|m| *m == cur.seek_audio_mode).unwrap_or(0),
+    );
+    let seek_ms = p.number(
+        "Length of what you hear when moving (milliseconds)",
+        SEEK_MS.0 as f64,
+        SEEK_MS.1 as f64,
+        cur.seek_audio_ms as f64,
+        10.0,
+        0,
     );
     p.finish();
 
@@ -488,6 +572,10 @@ pub fn show() {
             default_zoom: sel(&zoom),
             check_updates: check_updates.is_checked(),
             update_channel: Channel::ALL[sel(&channel)],
+            channel_playback: CHANNEL_PLAYBACK[sel(&chan_play)].0,
+            seek_audio: seek_audio.is_checked(),
+            seek_audio_mode: SeekAudio::ALL[sel(&seek_mode)],
+            seek_audio_ms: (seek_ms.value().round() as u32).clamp(SEEK_MS.0, SEEK_MS.1),
         };
         dlg.destroy();
         with(|s| s.apply_settings(new));

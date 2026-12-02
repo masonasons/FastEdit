@@ -248,25 +248,102 @@ pub fn insert_silence() {
     }
 }
 
+/// Edit > Channels > Select Channels (GoldWave's Channel Selector): a
+/// checkbox per channel, plus All (and Left / Right for surround sounds,
+/// which pick every left or right channel).
+pub fn select_channels() {
+    let Some((f, info)) = with(|s| (s.frame, s.doc.as_ref().map(|d| (d.channels(), d.channel_mask())))) else {
+        return;
+    };
+    let Some((n, mask)) = info else {
+        with(|s| s.say("No sound open"));
+        return;
+    };
+    if n < 2 {
+        with(|s| s.say("This sound is mono"));
+        return;
+    }
+    let form = Form::new(&f, "Select Channels");
+    let boxes: Vec<CheckBox> = (0..n.min(64))
+        .map(|c| {
+            let name = fastedit_core::channel_name(c, n);
+            let label = if n == 2 { name } else { format!("Channel {}", c + 1) };
+            form.checkbox(&label, mask.contains(c))
+        })
+        .collect();
+    let all_btn = Button::builder(&form.dlg).with_label("&All").build();
+    let mut extra = vec![all_btn];
+    let set = {
+        let boxes = boxes.clone();
+        move |pick: &dyn Fn(usize) -> bool| {
+            for (c, b) in boxes.iter().enumerate() {
+                b.set_value(pick(c));
+            }
+        }
+    };
+    {
+        let set = set.clone();
+        all_btn.on_click(move |_| set(&|_| true));
+    }
+    if n > 2 {
+        // GoldWave: "Left selects all left channels", "Right all right".
+        let left = Button::builder(&form.dlg).with_label("&Left Channels").build();
+        let right = Button::builder(&form.dlg).with_label("&Right Channels").build();
+        {
+            let set = set.clone();
+            left.on_click(move |_| set(&|c| c % 2 == 0));
+        }
+        right.on_click(move |_| set(&|c| c % 2 == 1));
+        extra.push(left);
+        extra.push(right);
+    }
+    form.finish_layout(&extra);
+    if let Some(b) = boxes.first() {
+        b.set_focus();
+    }
+    loop {
+        if !form.show() {
+            return;
+        }
+        let flags: Vec<bool> = boxes.iter().map(CheckBox::is_checked).collect();
+        if !flags.contains(&true) {
+            invalid("Select at least one channel", &boxes[0]);
+            continue;
+        }
+        with(|s| s.set_channel_mask(fastedit_core::ChannelMask::from_flags(&flags)));
+        return;
+    }
+}
+
 /// The Mix dialog's settings, remembered between uses.
 #[derive(Clone, Copy)]
 struct MixSettings {
     at_start_marker: bool,
     offset_secs: f64,
     volume_db: f64,
+    /// The original audio's volume under the mix.
+    original_db: f64,
     invert: bool,
     fit: bool,
 }
 
 thread_local! {
     static LAST_MIX: std::cell::Cell<MixSettings> = const {
-        std::cell::Cell::new(MixSettings { at_start_marker: false, offset_secs: 0.0, volume_db: 0.0, invert: false, fit: false })
+        std::cell::Cell::new(MixSettings {
+            at_start_marker: false,
+            offset_secs: 0.0,
+            volume_db: 0.0,
+            original_db: 0.0,
+            invert: false,
+            fit: false,
+        })
     };
 }
 
 /// Edit > Mix (Ctrl+M): mix the clipboard into the sound, GoldWave style:
-/// where it starts (cursor or start marker, plus an offset), its volume,
-/// invert, and trim/loop to fit the selection. F4 previews the mixed part.
+/// where it starts (cursor or start marker, plus an offset), its volume and
+/// the original audio's volume under it, invert, and trim/loop to fit the
+/// selection. F4 previews the mixed part.
 pub fn mix() {
     let Some(Some((f, rate, has_sel))) = with(|s| {
         if !s.need_doc() {
@@ -288,6 +365,8 @@ pub fn mix() {
     let offset =
         form.number_limited("Time where mix will begin, after that point (s)", 0.0, 600.0, (0.0, 86_400.0), last.offset_secs, 0.1, 3);
     let volume = form.number_limited("Clipboard volume (dB)", -60.0, 12.0, (-120.0, 24.0), last.volume_db, 0.5, 1);
+    let original =
+        form.number_limited("Original audio volume (dB)", -60.0, 12.0, (-120.0, 24.0), last.original_db, 0.5, 1);
     let invert = form.checkbox("Invert the clipboard", last.invert);
     let fit = has_sel.then(|| form.checkbox("Trim or loop the clipboard to fit the selection", last.fit));
     let preview_btn = Button::builder(&form.dlg).with_label("&Preview (F4)").build();
@@ -295,11 +374,12 @@ pub fn mix() {
     form.finish_layout(&[preview_btn, stop_btn]);
 
     let read = {
-        let (offset, volume) = (offset.clone(), volume.clone());
+        let (offset, volume, original) = (offset.clone(), volume.clone(), original.clone());
         move || MixSettings {
             at_start_marker: at.get_selection() == Some(1),
             offset_secs: offset.value(),
             volume_db: volume.value(),
+            original_db: original.value(),
             invert: invert.is_checked(),
             fit: fit.is_some_and(|c| c.is_checked()),
         }
@@ -313,7 +393,8 @@ pub fn mix() {
         let gain = fastedit_dsp::db_to_gain(m.volume_db as f32) * if m.invert { -1.0 } else { 1.0 };
         // Fit to the rest of the selection after the start point.
         let fit_len = (m.fit && !sel.is_empty()).then(|| sel.end.saturating_sub(at)).filter(|n| *n > 0);
-        fastedit_core::MixOptions { at, gain, fit_len }
+        let original_gain = fastedit_dsp::db_to_gain(m.original_db as f32);
+        fastedit_core::MixOptions { at, gain, original_gain, fit_len }
     };
 
     let preview = {

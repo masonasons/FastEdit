@@ -351,6 +351,10 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
         ("store_selection", "Store the selection", "Selection", Key(StoreSelection)),
         ("recall_selection", "Recall the stored selection", "Selection", Key(RecallSelection)),
         ("insert_silence", "Insert silence", "Edit", Menu(ids::INSERT_SILENCE)),
+        ("next_channel", "Select the next channel", "Channels", Menu(ids::NEXT_CHANNEL)),
+        ("prev_channel", "Select the previous channel", "Channels", Menu(ids::PREV_CHANNEL)),
+        ("all_channels", "Select all channels", "Channels", Menu(ids::ALL_CHANNELS)),
+        ("select_channels", "Choose channels", "Channels", Menu(ids::SELECT_CHANNELS)),
         ("play1", "Play button 1 (set in Settings)", "Playback", Menu(ids::PLAY1)),
         ("play2", "Play button 2 (set in Settings)", "Playback", Menu(ids::PLAY2)),
         ("play3", "Play button 3 (set in Settings)", "Playback", Menu(ids::PLAY3)),
@@ -375,6 +379,7 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
         ("speed_up", "Varispeed faster", "Playback", Key(SpeedUp)),
         ("speed_down", "Varispeed slower", "Playback", Key(SpeedDown)),
         ("goto", "Go to time", "Navigation", Menu(ids::GOTO)),
+        ("seek_audio", "Hear the audio when moving while stopped, on or off", "Navigation", Menu(ids::SEEK_AUDIO)),
         ("seek_back", "Move back one step", "Navigation", Key(SeekBack)),
         ("seek_forward", "Move forward one step", "Navigation", Key(SeekForward)),
         ("seek_back_big", "Move back ten steps", "Navigation", Key(Seek(Amount::Steps(-10)))),
@@ -549,6 +554,10 @@ const GOLDWAVE: &[(&str, &[&str])] = &[
     ("settings", &["Ctrl+,", "F11"]),
     ("next_sound", &["Ctrl+Tab", "Ctrl+F6"]),
     ("prev_sound", &["Ctrl+Shift+Tab", "Ctrl+Shift+F6"]),
+    // Sound Forge's channel stepping, which the user prefers to GoldWave's.
+    ("next_channel", &["Tab"]),
+    ("prev_channel", &["Shift+Tab"]),
+    ("seek_audio", &["/"]),
     ("keys_help", &["F1"]),
 ];
 
@@ -632,6 +641,11 @@ const SOUNDFORGE: &[(&str, &[&str])] = &[
     ("settings", &["Ctrl+,"]),
     ("next_sound", &["Ctrl+Tab", "Ctrl+F6"]),
     ("prev_sound", &["Ctrl+Shift+Tab", "Ctrl+Shift+F6"]),
+    // "Switch the selection through the channels".
+    ("next_channel", &["Tab"]),
+    ("prev_channel", &["Shift+Tab"]),
+    // Slash is Sound Forge's selection toggle; seek audio gets Shift+Slash.
+    ("seek_audio", &["Shift+/"]),
     ("keys_help", &["F1"]),
 ];
 
@@ -787,6 +801,22 @@ mod tests {
         assert_eq!(Combo::parse("[").unwrap().spoken(), "Left bracket");
         assert!(Combo::parse("Ctrl+").is_none());
         assert!(Combo::parse("Banana").is_none());
+    }
+
+    #[test]
+    fn sound_forge_shift_arrows_select_and_tab_steps_channels() {
+        let sf = Keymap::preset("soundforge");
+        let cmd = |k: &str| sf.command_for(Combo::parse(k).unwrap()).map(str::to_string);
+        // forge.txt: "Select from the cursor to the next/previous screen
+        // pixel: Shift+Right/Left Arrow".
+        assert_eq!(cmd("Shift+Right").as_deref(), Some("extend_forward"));
+        assert_eq!(cmd("Shift+Left").as_deref(), Some("extend_back"));
+        assert_eq!(cmd("Tab").as_deref(), Some("next_channel"));
+        assert_eq!(cmd("Shift+Tab").as_deref(), Some("prev_channel"));
+        assert_eq!(cmd("/").as_deref(), Some("select_toggle"));
+        let gw = Keymap::preset("goldwave");
+        assert_eq!(gw.command_for(Combo::parse("/").unwrap()), Some("seek_audio"));
+        assert_eq!(gw.command_for(Combo::parse("Tab").unwrap()), Some("next_channel"));
     }
 
     #[test]

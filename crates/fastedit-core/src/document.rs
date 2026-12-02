@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use crate::audio::Audio;
+use crate::channels::ChannelMask;
 
 /// Selection between the start and finish markers, GoldWave style. Always
 /// `start <= end`. A fresh document selects everything.
@@ -44,6 +45,8 @@ pub struct Document {
     /// Max undo levels kept. Snapshots share sample storage, so this mostly
     /// bounds memory held by superseded effect output.
     pub undo_limit: usize,
+    /// The channels edits and effects act on (see [`ChannelMask`]).
+    chans: ChannelMask,
 }
 
 impl Document {
@@ -58,7 +61,30 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             undo_limit: 200,
+            chans: ChannelMask::ALL,
         }
+    }
+
+    // ---- channel selection ------------------------------------------------
+
+    /// The selected channels, valid for this sound's channel count.
+    pub fn channel_mask(&self) -> ChannelMask {
+        self.chans.normalized(self.channels())
+    }
+
+    pub fn set_channel_mask(&mut self, mask: ChannelMask) {
+        self.chans = mask.normalized(self.channels());
+    }
+
+    /// Every channel is selected (the usual case: edits act on the whole
+    /// sound).
+    pub fn all_channels(&self) -> bool {
+        self.chans.is_all(self.channels())
+    }
+
+    /// Tab / Shift+Tab: step the selection through the channels.
+    pub fn cycle_channels(&mut self, forward: bool) {
+        self.chans = self.channel_mask().cycle(self.channels(), forward);
     }
 
     pub fn audio(&self) -> &Audio {
@@ -250,15 +276,99 @@ impl Document {
 
     /// Replace `range` with processed audio of possibly different length.
     /// The selection is set to the new material.
+    /// `with` has this sound's channel count; only the selected channels
+    /// take it (see [`Document::splice`]).
     pub fn replace_range(&mut self, label: &str, range: Range<usize>, with: &Audio) {
         self.checkpoint(label);
-        self.audio.splice(range.clone(), with);
+        self.splice(range.clone(), with);
         self.sel = Selection { start: range.start, end: range.start + with.len() };
         self.cursor = self.cursor.min(self.len());
     }
 
+    /// Replace `range` with `with` (which has this sound's channel count) in
+    /// the selected channels only. Unselected channels keep their audio.
+    /// If the lengths differ, what follows the range moves in the selected
+    /// channels only, and whichever channels end up shorter are padded with
+    /// silence at the end (GoldWave does the same), so the sound stays
+    /// rectangular.
+    fn splice(&mut self, range: Range<usize>, with: &Audio) {
+        if self.all_channels() {
+            self.audio.splice(range, with);
+            return;
+        }
+        let n = self.channels();
+        let with = if with.channels() == n { with.clone() } else { with.with_channels(n) };
+        let mask = self.channel_mask();
+        let end = if with.len() == range.len() { range.end } else { self.len() };
+        let old = planar(&self.audio, range.start..end);
+        let rest = planar(&self.audio, range.end..end);
+        let new = planar(&with, 0..with.len());
+        let mut chans: Vec<Vec<f32>> = old
+            .into_iter()
+            .zip(new.into_iter().zip(rest))
+            .enumerate()
+            .map(|(c, (old, (mut new, rest)))| {
+                if mask.contains(c) {
+                    new.extend_from_slice(&rest);
+                    new
+                } else {
+                    old
+                }
+            })
+            .collect();
+        let out_len = chans.iter().map(Vec::len).max().unwrap_or(0);
+        for c in chans.iter_mut() {
+            c.resize(out_len, 0.0);
+        }
+        self.audio.splice(range.start..end, &Audio::from_planar(self.rate(), chans));
+    }
+
+    /// `processed` (this sound's channel count) with its unselected
+    /// channels put back to the original audio from `start` on: what
+    /// applying it would sound like. For previews rendered off to the side.
+    pub fn keep_unselected(&self, start: usize, processed: &Audio) -> Audio {
+        if self.all_channels() || processed.channels() != self.channels() {
+            return processed.clone();
+        }
+        let mask = self.channel_mask();
+        let len = processed.len();
+        let start = start.min(self.len());
+        let old = planar(&self.audio, start..(start + len).min(self.len()));
+        let new = planar(processed, 0..len);
+        let chans = new
+            .into_iter()
+            .zip(old)
+            .enumerate()
+            .map(|(c, (new, mut old))| {
+                if mask.contains(c) {
+                    new
+                } else {
+                    old.resize(len, 0.0);
+                    old
+                }
+            })
+            .collect();
+        Audio::from_planar(processed.rate(), chans)
+    }
+
+    /// The selection's audio, in the selected channels only (one channel
+    /// selected gives a mono clip).
     pub fn copy(&self) -> Option<Audio> {
-        (!self.sel.is_empty()).then(|| self.audio.slice(self.sel.range()))
+        if self.sel.is_empty() {
+            return None;
+        }
+        let clip = self.audio.slice(self.sel.range());
+        if self.all_channels() {
+            return Some(clip);
+        }
+        let mut chans = planar(&clip, 0..clip.len());
+        let mask = self.channel_mask();
+        let mut c = 0;
+        chans.retain(|_| {
+            c += 1;
+            mask.contains(c - 1)
+        });
+        Some(Audio::from_planar(clip.rate(), chans))
     }
 
     pub fn cut(&mut self) -> Option<Audio> {
@@ -273,20 +383,26 @@ impl Document {
         }
         self.checkpoint("Delete");
         let start = self.sel.start;
-        self.audio.delete(self.sel.range());
+        self.splice(self.sel.range(), &Audio::silence(self.rate(), self.channels(), 0));
         self.sel = Selection { start, end: start };
         self.cursor = start;
         true
     }
 
-    /// Keep only the selection.
+    /// Keep only the selection (in the selected channels; others keep
+    /// their audio and the sound keeps its length).
     pub fn trim(&mut self) -> bool {
         if self.sel.is_empty() {
             return false;
         }
         self.checkpoint("Trim");
-        self.audio.crop(self.sel.range());
-        self.select_all();
+        if self.all_channels() {
+            self.audio.crop(self.sel.range());
+        } else {
+            let kept = self.audio.slice(self.sel.range());
+            self.splice(0..self.len(), &kept);
+        }
+        self.sel = Selection { start: 0, end: self.sel.len() };
         self.cursor = 0;
         true
     }
@@ -297,7 +413,7 @@ impl Document {
         let clip = self.conform(clip);
         self.checkpoint("Paste");
         let at = self.cursor;
-        self.audio.insert(at, &clip);
+        self.splice(at..at, &clip);
         self.sel = Selection { start: at, end: at + clip.len() };
     }
 
@@ -307,7 +423,7 @@ impl Document {
         let clip = self.conform(clip);
         let at = at.min(self.len());
         self.checkpoint(label);
-        self.audio.insert(at, &clip);
+        self.splice(at..at, &clip);
         self.sel = Selection { start: at, end: at + clip.len() };
     }
 
@@ -318,7 +434,7 @@ impl Document {
         let at = at.min(self.len());
         let end = (at + clip.len()).min(self.len());
         self.checkpoint("Overwrite");
-        self.audio.splice(at..end, &clip);
+        self.splice(at..end, &clip);
         self.sel = Selection { start: at, end: at + clip.len() };
     }
 
@@ -331,7 +447,7 @@ impl Document {
         let clip = self.conform(clip);
         let start = self.sel.start;
         self.checkpoint("Replace");
-        self.audio.splice(self.sel.range(), &clip);
+        self.splice(self.sel.range(), &clip);
         self.sel = Selection { start, end: start + clip.len() };
         true
     }
@@ -339,7 +455,7 @@ impl Document {
     /// Mix into the existing audio starting at the cursor, at full volume.
     pub fn mix_paste(&mut self, clip: &Audio, gain: f32) {
         let at = self.cursor;
-        self.mix("Mix", clip, MixOptions { at, gain, fit_len: None });
+        self.mix("Mix", clip, MixOptions { at, gain, original_gain: 1.0, fit_len: None });
     }
 
     /// What mixing `clip` would produce: the document range it changes
@@ -359,6 +475,15 @@ impl Document {
                 dst.extend_from_slice(src);
             }
         });
+        // The original's volume under the mix, in the selected channels.
+        if opts.original_gain != 1.0 {
+            let mask = self.channel_mask();
+            for (_, m) in mixed.iter_mut().enumerate().filter(|(c, _)| mask.contains(*c)) {
+                for s in m.iter_mut() {
+                    *s *= opts.original_gain;
+                }
+            }
+        }
         // Past the end of the sound the mix lands on silence.
         for m in mixed.iter_mut() {
             m.resize(clip.len(), 0.0);
@@ -387,18 +512,43 @@ impl Document {
         self.checkpoint("Insert silence");
         let s = Audio::silence(self.rate(), self.channels(), frames);
         let at = self.cursor;
-        self.audio.insert(at, &s);
+        self.splice(at..at, &s);
         self.sel = Selection { start: at, end: at + frames };
     }
 
-    /// `clip` converted to this document's channel count and sample rate.
+    /// `clip` converted to this document's sample rate and laid out for its
+    /// channels: with every channel selected, converted to this sound's
+    /// channel count; otherwise converted to as many channels as are
+    /// selected and placed in those (a mono clip goes into the one selected
+    /// channel), with the unselected channels silent.
     pub fn conform(&self, clip: &Audio) -> Audio {
-        let mut c = clip.with_channels(self.channels());
-        if c.rate() != self.rate() {
-            c = c.resampled(self.rate());
+        let mut clip = clip.clone();
+        if clip.rate() != self.rate() {
+            clip = clip.resampled(self.rate());
         }
-        c
+        let n = self.channels();
+        if self.all_channels() {
+            return clip.with_channels(n);
+        }
+        let idx = self.channel_mask().indices(n);
+        let src = planar(&clip.with_channels(idx.len()), 0..clip.len());
+        let mut chans = vec![vec![0.0; clip.len()]; n];
+        for (s, &c) in src.into_iter().zip(&idx) {
+            chans[c] = s;
+        }
+        Audio::from_planar(self.rate(), chans)
     }
+}
+
+/// `range` of `audio` as one buffer per channel.
+fn planar(audio: &Audio, range: Range<usize>) -> Vec<Vec<f32>> {
+    let mut chans: Vec<Vec<f32>> = vec![Vec::with_capacity(range.len()); audio.channels()];
+    audio.for_each_chunk(range, |_, c| {
+        for (d, s) in chans.iter_mut().zip(c) {
+            d.extend_from_slice(s);
+        }
+    });
+    chans
 }
 
 /// How to mix the clipboard in (Edit > Mix).
@@ -408,6 +558,9 @@ pub struct MixOptions {
     pub at: usize,
     /// Linear gain for the clipboard; negative inverts it.
     pub gain: f32,
+    /// Linear gain for the original audio where the clipboard is mixed in
+    /// (1 leaves it as it is).
+    pub original_gain: f32,
     /// Trim or loop the clipboard to exactly this many frames.
     pub fit_len: Option<usize>,
 }
@@ -444,7 +597,7 @@ mod tests {
     fn mix_adds_at_position_with_gain_and_grows_past_end() {
         let mut d = Document::new(ramp(1000, 100, 0.25), None);
         let clip = ramp(1000, 30, 0.5);
-        d.mix("Mix", &clip, MixOptions { at: 80, gain: 0.5, fit_len: None });
+        d.mix("Mix", &clip, MixOptions { at: 80, gain: 0.5, original_gain: 1.0, fit_len: None });
         assert_eq!(d.len(), 110);
         assert!((d.audio().sample(0, 79) - 0.25).abs() < 1e-6);
         assert!((d.audio().sample(0, 85) - 0.5).abs() < 1e-6, "{}", d.audio().sample(0, 85));
@@ -486,7 +639,7 @@ mod tests {
     #[test]
     fn mix_inverted_cancels_identical_audio() {
         let mut d = Document::new(ramp(1000, 100, 0.3), None);
-        d.mix("Mix", &ramp(1000, 100, 0.3), MixOptions { at: 0, gain: -1.0, fit_len: None });
+        d.mix("Mix", &ramp(1000, 100, 0.3), MixOptions { at: 0, gain: -1.0, original_gain: 1.0, fit_len: None });
         assert!((0..100).all(|i| d.audio().sample(0, i).abs() < 1e-6));
     }
 
@@ -498,7 +651,7 @@ mod tests {
         assert_eq!(got, vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0]);
         assert_eq!(fit_length(&short, 2).len(), 2);
         let mut d = Document::new(ramp(1000, 100, 0.0), None);
-        d.mix("Mix", &ramp(1000, 10, 0.1), MixOptions { at: 20, gain: 1.0, fit_len: Some(50) });
+        d.mix("Mix", &ramp(1000, 10, 0.1), MixOptions { at: 20, gain: 1.0, original_gain: 1.0, fit_len: Some(50) });
         assert_eq!(d.len(), 100);
         assert_eq!(d.selection().range(), 20..70);
         assert!((d.audio().sample(0, 65) - 0.1).abs() < 1e-6);
@@ -509,7 +662,7 @@ mod tests {
     fn mix_conforms_rate_and_channels() {
         let mut d = Document::new(ramp(2000, 100, 0.0), None);
         let mono_half_rate = Audio::from_planar(1000, vec![vec![0.5; 10]]);
-        d.mix("Mix", &mono_half_rate, MixOptions { at: 0, gain: 1.0, fit_len: None });
+        d.mix("Mix", &mono_half_rate, MixOptions { at: 0, gain: 1.0, original_gain: 1.0, fit_len: None });
         assert_eq!(d.selection().len(), 20);
         assert_eq!(d.audio().channels(), 2);
     }
@@ -624,5 +777,104 @@ mod tests {
         assert_eq!(d.len(), 13);
         assert_eq!(d.audio().sample(0, 8), 9.0);
         assert_eq!(d.audio().sample(0, 12), 1.0);
+    }
+
+    /// Left counts 0, 1, 2…; right counts 100, 101, 102…
+    fn counting_stereo(n: usize) -> Document {
+        let l: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        let r: Vec<f32> = (0..n).map(|i| 100.0 + i as f32).collect();
+        Document::new(Audio::from_planar(1000, vec![l, r]), None)
+    }
+
+    fn chan(d: &Document, c: usize) -> Vec<f32> {
+        (0..d.len()).map(|i| d.audio().sample(c, i)).collect()
+    }
+
+    fn right_only(d: &mut Document) {
+        d.set_channel_mask(ChannelMask::only(1));
+        assert!(!d.all_channels());
+    }
+
+    #[test]
+    fn delete_in_one_channel_pads_it_and_leaves_the_other() {
+        let mut d = counting_stereo(10);
+        right_only(&mut d);
+        d.set_selection(2, 5);
+        assert!(d.delete());
+        assert_eq!(d.len(), 10);
+        assert_eq!(chan(&d, 0), (0..10).map(|i| i as f32).collect::<Vec<_>>());
+        assert_eq!(chan(&d, 1), vec![100.0, 101.0, 105.0, 106.0, 107.0, 108.0, 109.0, 0.0, 0.0, 0.0]);
+        d.undo();
+        assert_eq!(chan(&d, 1)[2], 102.0);
+    }
+
+    #[test]
+    fn copy_of_one_channel_is_mono_and_pastes_into_one_channel() {
+        let mut d = counting_stereo(10);
+        d.set_channel_mask(ChannelMask::only(0));
+        d.set_selection(0, 2);
+        let clip = d.copy().unwrap();
+        assert_eq!(clip.channels(), 1);
+        assert_eq!(clip.sample(0, 1), 1.0);
+        // Paste into the right channel only: it grows there; the left is
+        // padded with silence at the end.
+        right_only(&mut d);
+        d.set_cursor(1);
+        d.paste(&clip);
+        assert_eq!(d.len(), 12);
+        assert_eq!(chan(&d, 1)[..5], [100.0, 0.0, 1.0, 101.0, 102.0]);
+        assert_eq!(chan(&d, 0)[..3], [0.0, 1.0, 2.0]);
+        assert_eq!(chan(&d, 0)[10..], [0.0, 0.0]);
+        assert_eq!(d.selection().range(), 1..3);
+    }
+
+    #[test]
+    fn same_length_replace_touches_only_the_selected_channel() {
+        let mut d = counting_stereo(10);
+        right_only(&mut d);
+        // An effect's output for 3..6 (both channels; only the right is used).
+        let fx = Audio::from_planar(1000, vec![vec![-1.0; 3], vec![-2.0; 3]]);
+        d.replace_range("Effect", 3..6, &fx);
+        assert_eq!(d.len(), 10);
+        assert_eq!(chan(&d, 0)[3], 3.0);
+        assert_eq!(chan(&d, 1)[2..7], [102.0, -2.0, -2.0, -2.0, 106.0]);
+        // A preview rendered off to the side keeps the left as it is.
+        let p = d.keep_unselected(3, &fx);
+        assert_eq!((p.sample(0, 0), p.sample(1, 0)), (3.0, -2.0));
+    }
+
+    #[test]
+    fn mix_silence_and_trim_in_one_channel() {
+        let mut d = counting_stereo(10);
+        right_only(&mut d);
+        let clip = Audio::from_planar(1000, vec![vec![1000.0; 2]]);
+        // The original at half volume under the mix, in the right only.
+        d.mix("Mix", &clip, MixOptions { at: 0, gain: 1.0, original_gain: 0.5, fit_len: None });
+        assert_eq!((chan(&d, 0)[0], chan(&d, 1)[0], chan(&d, 1)[1]), (0.0, 1050.0, 1050.5));
+        assert_eq!(chan(&d, 1)[2], 102.0, "past the mix the original is untouched");
+        d.set_cursor(0);
+        d.insert_silence(2);
+        assert_eq!(d.len(), 12);
+        assert_eq!(chan(&d, 0)[..2], [0.0, 1.0]);
+        assert_eq!(chan(&d, 1)[..3], [0.0, 0.0, 1050.0]);
+        d.set_selection(4, 6);
+        assert!(d.trim());
+        assert_eq!(d.len(), 12);
+        assert_eq!(chan(&d, 1)[..3], [102.0, 103.0, 0.0]);
+        assert_eq!(chan(&d, 0)[..2], [0.0, 1.0]);
+    }
+
+    #[test]
+    fn all_channels_behave_as_before() {
+        let mut d = counting_stereo(10);
+        d.cycle_channels(true);
+        d.cycle_channels(true);
+        d.cycle_channels(true);
+        assert!(d.all_channels());
+        d.set_selection(2, 5);
+        d.delete();
+        assert_eq!(d.len(), 7);
+        d.set_selection(0, 2);
+        assert_eq!(d.copy().unwrap().channels(), 2);
     }
 }

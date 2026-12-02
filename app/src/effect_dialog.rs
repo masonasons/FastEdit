@@ -317,14 +317,22 @@ fn show(frame: Frame, effect: &'static dyn Effect, target: Target) -> Option<(Ve
                 return;
             }
             let from = ((frac.clamp(0.0, 1.0) * len as f64) as usize).min(len - 1);
-            with(|s| match s.engine.as_mut() {
-                Some(en) => {
-                    en.stop();
-                    en.set_processor(None);
-                    en.set_source(std::sync::Arc::new(rendered.audio));
-                    en.play(from, 0..len, true);
+            let start = clip.start;
+            with(|s| {
+                // Channels outside the channel selection stay as they are.
+                let audio = match &s.doc {
+                    Some(d) => d.keep_unselected(start, &rendered.audio),
+                    None => rendered.audio,
+                };
+                match s.engine.as_mut() {
+                    Some(en) => {
+                        en.stop();
+                        en.set_processor(None);
+                        en.set_source(std::sync::Arc::new(audio));
+                        en.play(from, 0..len, true);
+                    }
+                    None => s.say("No audio output device"),
                 }
-                None => s.say("No audio output device"),
             });
         }
     };

@@ -213,6 +213,19 @@ pub fn command(id: i32) {
         }
         ids::KEYS_HELP => dialogs::keys_help(),
         ids::ABOUT => dialogs::about(),
+        ids::NEXT_CHANNEL => {
+            with(|s| s.cycle_channels(true));
+        }
+        ids::PREV_CHANNEL => {
+            with(|s| s.cycle_channels(false));
+        }
+        ids::ALL_CHANNELS => {
+            with(|s| s.set_channel_mask(fastedit_core::ChannelMask::ALL));
+        }
+        ids::SELECT_CHANNELS => dialogs::select_channels(),
+        ids::SEEK_AUDIO => {
+            with(|s| s.toggle_seek_audio());
+        }
         ids::CHECK_UPDATES => {
             if let Some(channel) = with(|s| s.settings.update_channel) {
                 with(|s| s.say("Checking for updates"));

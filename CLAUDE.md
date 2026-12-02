@@ -288,6 +288,37 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, &Window, Help.
 - Window menu: Next/Previous, then check items at `ids::SOUND_BASE + i`
   (current one checked), rebuilt from `refresh()` only when labels change.
 
+## Channel selection
+
+- `fastedit_core::ChannelMask` (u64 bitset; `normalized(n)` drops bits past
+  the channel count and treats empty as all). Each `Document` keeps one;
+  Tab / Shift+Tab (both presets, Sound Forge's behaviour) step all → 1 → 2 →
+  … → all; Edit > Channels > Select Channels is GoldWave's Channel Selector
+  (checkboxes, All, Left/Right for surround).
+- Edits act on the selected channels only through `Document::splice`:
+  unselected channels keep their audio; if a length changes, what follows
+  moves in the selected channels only and the shorter channels are padded
+  with silence at the end (GoldWave). `copy` gives just the selected
+  channels (one → mono); `conform` lays a clip into the selected channels;
+  `replace_range` (effects, generators) takes full-channel audio and uses
+  only the selected channels; `mix_result` only adds into them.
+- Engine `set_channels(mask, ChannelPlayback)`: effect previews put the
+  unselected channels back dry after the processor; playback can play all
+  (default), mute unselected (GoldWave's default) or solo the selection
+  (Settings > Playback). Offline previews use `Document::keep_unselected`.
+
+## Seek audio
+
+- Settings > Playback "Hear the audio when moving while stopped" (Slash in
+  GoldWave, Shift+Slash in Sound Forge, where Slash toggles the selection):
+  a short piece at the new position, or scrub (the passage, sped up to
+  cover it in about the set time, 1–16×, backwards when moving back;
+  `state::scrub_plan`, tested). `App.seek_preview` marks it so the
+  transport still counts as stopped (`play_state()`); backward scrubs stop
+  on a deadline from the 40 ms tick.
+- Mix dialog has "Original audio volume (dB)" (`MixOptions::original_gain`,
+  applied under the mixed part, selected channels only).
+
 ## Roadmap / not done
 
 Checking the Linux app with Orca and the macOS app with VoiceOver; Linux

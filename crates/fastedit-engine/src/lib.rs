@@ -25,8 +25,50 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
-use fastedit_core::Audio;
+use fastedit_core::{Audio, ChannelMask};
 use fastedit_dsp::Processor;
+
+/// How channels outside the channel selection sound during playback.
+/// Effect previews always leave them unprocessed, as applying would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChannelPlayback {
+    /// Play every channel as it is.
+    #[default]
+    All,
+    /// Silence the unselected channels (GoldWave's default).
+    MuteUnselected,
+    /// Play the selected channels alone, mixed into every speaker.
+    Solo,
+}
+
+/// Apply `mode` to one block of source frames (`mask` already normalized;
+/// nothing to do when every channel is selected).
+fn apply_channel_mode(bufs: &mut [&mut [f32]], mask: ChannelMask, mode: ChannelPlayback) {
+    let nch = bufs.len();
+    if mask.is_all(nch) {
+        return;
+    }
+    match mode {
+        ChannelPlayback::All => {}
+        ChannelPlayback::MuteUnselected => {
+            for (c, b) in bufs.iter_mut().enumerate() {
+                if !mask.contains(c) {
+                    b.fill(0.0);
+                }
+            }
+        }
+        ChannelPlayback::Solo => {
+            let n = bufs.first().map_or(0, |b| b.len());
+            let k = (0..nch).filter(|&c| mask.contains(c)).count().max(1) as f32;
+            for i in 0..n {
+                let v = (0..nch).filter(|&c| mask.contains(c)).map(|c| bufs[c][i]).sum::<f32>() / k;
+                for b in bufs.iter_mut() {
+                    b[i] = v;
+                }
+            }
+        }
+    }
+}
 
 pub const MAX_PARAMS: usize = 16;
 const FETCH: usize = 256;
@@ -53,6 +95,7 @@ enum Cmd {
     Speed(f64),
     Processor(Option<Box<dyn Processor>>),
     Params([f32; MAX_PARAMS]),
+    Channels(ChannelMask, ChannelPlayback),
 }
 
 enum Garbage {
@@ -306,6 +349,12 @@ impl Engine {
         self.send(Cmd::Processor(p));
     }
 
+    /// The channel selection: an effect preview processes only these
+    /// channels, and `mode` says how the others are heard.
+    pub fn set_channels(&mut self, mask: ChannelMask, mode: ChannelPlayback) {
+        self.send(Cmd::Channels(mask, mode));
+    }
+
     pub fn set_params(&mut self, params: &[f32]) {
         let mut a = [0.0; MAX_PARAMS];
         for (d, s) in a.iter_mut().zip(params) {
@@ -381,6 +430,11 @@ struct Callback {
     /// Backwards scan position (source frames), used when speed < 0.
     rev_pos: f64,
     scratch: Vec<Vec<f32>>,
+    /// Channel selection and how unselected channels play.
+    chans: ChannelMask,
+    chan_mode: ChannelPlayback,
+    /// Unselected channels' dry audio, put back after a preview processor.
+    dry: Vec<Vec<f32>>,
 }
 
 impl Callback {
@@ -407,6 +461,9 @@ impl Callback {
             rev_pos: 0.0,
             // Reverse scanning reads up to |speed| × FETCH frames per chunk.
             scratch: (0..MAX_CH).map(|_| vec![0.0; FETCH * (MAX_SCAN_SPEED + 1)]).collect(),
+            chans: ChannelMask::ALL,
+            chan_mode: ChannelPlayback::All,
+            dry: (0..MAX_CH).map(|_| vec![0.0; FETCH]).collect(),
         }
     }
 
@@ -515,6 +572,17 @@ impl Callback {
                         p.set_params(&a);
                     }
                 }
+                Cmd::Channels(mask, mode) => {
+                    if (mask, mode) != (self.chans, self.chan_mode) {
+                        self.chans = mask;
+                        self.chan_mode = mode;
+                        // Heard at once, not after what's already buffered.
+                        if self.speed >= 0.0 {
+                            let pos = self.current_src();
+                            self.reset_fifo(pos);
+                        }
+                    }
+                }
             }
         }
     }
@@ -553,9 +621,24 @@ impl Callback {
             }
             let bufs = &mut bufs[..nch];
             audio.read(start, bufs);
+            let mask = self.chans.normalized(nch);
+            let partial = !mask.is_all(nch);
             if let Some(p) = self.proc.as_mut() {
+                // A preview processes only the selected channels, as
+                // applying the effect would.
+                if partial {
+                    for (c, b) in bufs.iter().enumerate().filter(|(c, _)| !mask.contains(*c)) {
+                        self.dry[c][..n].copy_from_slice(b);
+                    }
+                }
                 p.process(start.saturating_sub(self.region.start) as u64, bufs);
+                if partial {
+                    for (c, b) in bufs.iter_mut().enumerate().filter(|(c, _)| !mask.contains(*c)) {
+                        b.copy_from_slice(&self.dry[c][..n]);
+                    }
+                }
             }
+            apply_channel_mode(bufs, mask, self.chan_mode);
         }
         for ch in 0..nch {
             self.fifo[ch].extend_from_slice(&self.scratch[ch][..n]);
@@ -668,6 +751,7 @@ impl Callback {
                     *b = &mut s[..span];
                 }
                 audio.read(lo_c, &mut bufs[..nch]);
+                apply_channel_mode(&mut bufs[..nch], self.chans.normalized(nch), self.chan_mode);
             }
             for k in 0..n {
                 let p = self.rev_pos - lo_c as f64;
@@ -859,5 +943,51 @@ mod tests {
         c.render(&mut out);
         let p = c.shared.pos.load(Ordering::Relaxed);
         assert!(p < 24000 - 3900 && p > 24000 - 4100, "{p}");
+    }
+
+    /// Silences everything it's given.
+    struct Zero;
+    impl Processor for Zero {
+        fn set_params(&mut self, _: &[f32]) {}
+        fn reset(&mut self) {}
+        fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+            for b in bufs.iter_mut() {
+                b.fill(0.0);
+            }
+        }
+    }
+
+    /// Left 0.25, right 0.5; play some and return the last output frame.
+    fn last_frame(cmds: Vec<Cmd>) -> (f32, f32) {
+        let a = Audio::from_planar(48000, vec![vec![0.25; 48000], vec![0.5; 48000]]);
+        let (mut c, mut tx) = cb(a, 48000);
+        for cmd in cmds {
+            let _ = tx.push(cmd);
+        }
+        let _ = tx.push(Cmd::Play { from: 0, region: 0..48000, looping: false });
+        let mut out = vec![0.0f32; 2 * 4000];
+        c.render(&mut out);
+        (out[2 * 3999], out[2 * 3999 + 1])
+    }
+
+    #[test]
+    fn preview_processes_only_the_selected_channels() {
+        let right = ChannelMask::only(1);
+        let (l, r) =
+            last_frame(vec![Cmd::Processor(Some(Box::new(Zero))), Cmd::Channels(right, ChannelPlayback::All)]);
+        assert_eq!((l, r), (0.25, 0.0));
+        // Every channel selected: the whole preview is processed.
+        let (l, r) = last_frame(vec![Cmd::Processor(Some(Box::new(Zero)))]);
+        assert_eq!((l, r), (0.0, 0.0));
+    }
+
+    #[test]
+    fn unselected_channels_play_muted_or_solo() {
+        let left = ChannelMask::only(0);
+        assert_eq!(last_frame(vec![Cmd::Channels(left, ChannelPlayback::All)]), (0.25, 0.5));
+        assert_eq!(last_frame(vec![Cmd::Channels(left, ChannelPlayback::MuteUnselected)]), (0.25, 0.0));
+        assert_eq!(last_frame(vec![Cmd::Channels(left, ChannelPlayback::Solo)]), (0.25, 0.25));
+        // All selected: nothing changes in any mode.
+        assert_eq!(last_frame(vec![Cmd::Channels(ChannelMask::ALL, ChannelPlayback::Solo)]), (0.25, 0.5));
     }
 }

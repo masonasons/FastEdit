@@ -26,6 +26,11 @@ pub const INSERT_SILENCE: Id = 1112;
 pub const MARK_START: Id = 1113;
 pub const MARK_END: Id = 1114;
 pub const PASTE_NEW: Id = 1115;
+/// Edit > Channels.
+pub const NEXT_CHANNEL: Id = 1120;
+pub const PREV_CHANNEL: Id = 1121;
+pub const ALL_CHANNELS: Id = 1122;
+pub const SELECT_CHANNELS: Id = 1123;
 
 pub const PLAY1: Id = 1201;
 pub const PLAY2: Id = 1202;
@@ -33,6 +38,8 @@ pub const PLAY3: Id = 1203;
 pub const PAUSE: Id = 1207;
 pub const STOP: Id = 1208;
 pub const GOTO: Id = 1209;
+/// Hear the audio when moving while stopped (on/off).
+pub const SEEK_AUDIO: Id = 1210;
 
 pub const SPEAK_POSITION: Id = 1301;
 pub const SPEAK_START: Id = 1302;

@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use fastedit_core::io::{self, SaveFormat};
 use fastedit_core::time::{self, ZOOM_LEVELS};
-use fastedit_core::{Audio, Document};
+use fastedit_core::{Audio, ChannelMask, Document};
 use fastedit_engine::{Engine, State as PlayState};
 use fastedit_speech::{Priority, Speech};
 use wxdragon::prelude::*;
 
 use crate::docs::{self, DocList, Titled};
 use crate::ids;
-use crate::settings::{PlayMode, Settings};
+use crate::settings::{PlayMode, SeekAudio, Settings};
 
 // The Window menu's "switch to sound N" ids cover exactly the sounds it lists.
 const _: () = assert!((ids::SOUND_LAST - ids::SOUND_BASE + 1) as usize == docs::MENU_MAX);
@@ -64,7 +64,16 @@ pub struct App {
     stored_sel: Option<(usize, usize)>,
     /// Format of the last save this session (starts from the setting).
     pub save_format: SaveFormat,
+    /// Audio heard after moving while stopped (Settings: "Hear the audio
+    /// when moving while stopped"). While it plays, FastEdit still counts
+    /// as stopped.
+    seek_preview: Option<SeekPreview>,
     _timer: Option<Timer<Frame>>,
+}
+
+struct SeekPreview {
+    /// Backward scrubs ignore the play region, so they're stopped by time.
+    stop_at: Option<std::time::Instant>,
 }
 
 /// Where a marker moves to (GoldWave's marker commands).
@@ -146,6 +155,7 @@ pub fn build_ui(frame: Frame) {
         keymap: crate::keymap::Keymap::load(settings.space_stops),
         save_format: settings.save_format,
         settings,
+        seek_preview: None,
         _timer: Some(timer),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
@@ -266,7 +276,16 @@ fn build_menus() -> MenuBar {
         .append_item(ids::SET_MARKERS, &l(ids::SET_MARKERS, "Set Mar&kers..."), "Type exact start and finish times")
         .append_separator()
         .append_item(ids::INSERT_SILENCE, &l(ids::INSERT_SILENCE, "&Insert Silence..."), "Insert silence at the cursor")
+        .append_separator()
         .build();
+    // Which channels edits and effects act on.
+    let channels = Menu::builder()
+        .append_item(ids::NEXT_CHANNEL, &l(ids::NEXT_CHANNEL, "&Next Channel"), "Select the next channel on its own, then all of them")
+        .append_item(ids::PREV_CHANNEL, &l(ids::PREV_CHANNEL, "&Previous Channel"), "Select the previous channel on its own, then all of them")
+        .append_item(ids::ALL_CHANNELS, &l(ids::ALL_CHANNELS, "&All Channels"), "Edits and effects act on every channel")
+        .append_item(ids::SELECT_CHANNELS, &l(ids::SELECT_CHANNELS, "&Select Channels..."), "Choose any set of channels")
+        .build();
+    edit.append_submenu(channels, "C&hannels", "Which channels edits and effects act on");
     let control = Menu::builder()
         // Play labels are filled in from Settings by `update_play_labels`.
         .append_item(ids::PLAY1, &l(ids::PLAY1, "Play &1"), "Play button 1; set what it does in Settings")
@@ -277,6 +296,11 @@ fn build_menus() -> MenuBar {
         .append_item(ids::STOP, &l(ids::STOP, "S&top"), "Stop playback")
         .append_separator()
         .append_item(ids::GOTO, &l(ids::GOTO, "&Go To..."), "Move the cursor to a typed time")
+        .append_item(
+            ids::SEEK_AUDIO,
+            &l(ids::SEEK_AUDIO, "&Hear Audio When Moving (On/Off)"),
+            "While stopped, moving plays a short piece or scrubs (set in Settings)",
+        )
         .build();
     let view = Menu::builder()
         .append_item(ids::ZOOM_IN, &l(ids::ZOOM_IN, "Zoom &In"), "Smaller seek steps")
@@ -426,6 +450,42 @@ fn with_keys(by_menu: &[(Id, String)], id: Id, base: &str) -> String {
     if keys.is_empty() { base.to_string() } else { format!("{base} ({keys})") }
 }
 
+/// Scrubbing from `from` to `to` in about `dur` frames of listening: where
+/// to start playing and how fast (backwards when `to < from`). Faster for
+/// longer moves, up to 16 times; never slower than normal. A move too long
+/// for that plays just the part leading up to `to`. None for no move.
+fn scrub_plan(from: usize, to: usize, dur: f64) -> Option<(usize, f64)> {
+    if from == to {
+        return None;
+    }
+    let dist = from.abs_diff(to) as f64;
+    let speed = (dist / dur.max(1.0)).clamp(1.0, 16.0);
+    let span = dist.min(speed * dur.max(1.0)) as usize;
+    Some((if to > from { to - span } else { to + span }, speed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_plan;
+
+    #[test]
+    fn scrub_covers_the_move_in_about_the_set_time() {
+        // 1 s step at 44.1 kHz in 150 ms: about 6.7 times, the whole step.
+        let (start, speed) = scrub_plan(0, 44100, 6615.0).unwrap();
+        assert_eq!(start, 0);
+        assert!((speed - 6.667).abs() < 0.01, "{speed}");
+        // Backwards: starts where we were, plays back to the new spot.
+        assert_eq!(scrub_plan(44100, 0, 6615.0).unwrap().0, 44100);
+        // A tiny move plays at normal speed.
+        assert_eq!(scrub_plan(1000, 1100, 6615.0), Some((1000, 1.0)));
+        // A huge move: 16 times, only the last 16 × 150 ms before the target.
+        let (start, speed) = scrub_plan(0, 44100 * 60, 6615.0).unwrap();
+        assert_eq!(speed, 16.0);
+        assert_eq!(start, 44100 * 60 - 16 * 6615);
+        assert_eq!(scrub_plan(5, 5, 6615.0), None);
+    }
+}
+
 /// 40 ms UI tick: free retired engine objects, notice playback ending,
 /// recover from device loss, keep the status bar current while playing.
 fn tick() {
@@ -445,6 +505,13 @@ fn tick() {
             s.scan = None;
             s.say("Playback stopped because of an internal error");
             s.update_status();
+            return;
+        }
+        if let Some(p) = &s.seek_preview {
+            let due = p.stop_at.is_some_and(|t| std::time::Instant::now() >= t);
+            if due || ev.finished || s.engine.as_ref().is_some_and(|e| e.state() == PlayState::Stopped) {
+                s.end_seek_preview();
+            }
             return;
         }
         if ev.finished && s.scan.is_none() {
@@ -470,17 +537,137 @@ impl App {
         time::format_frames(frames, self.rate(), self.settings.time_format)
     }
 
+    /// The transport's state. The audio heard after moving while stopped
+    /// doesn't count as playing.
+    pub fn play_state(&self) -> PlayState {
+        match &self.engine {
+            Some(e) if self.seek_preview.is_none() => e.state(),
+            _ => PlayState::Stopped,
+        }
+    }
+
     pub fn is_playing(&self) -> bool {
-        self.engine.as_ref().is_some_and(|e| e.state() != PlayState::Stopped)
+        self.play_state() != PlayState::Stopped
     }
 
     /// Playback position while playing, otherwise the cursor.
     pub fn here(&self) -> usize {
         match (&self.engine, &self.doc) {
-            (Some(e), Some(_)) if e.state() != PlayState::Stopped => e.position(),
+            (Some(e), Some(_)) if self.is_playing() => e.position(),
             (_, Some(d)) => d.cursor(),
             _ => 0,
         }
+    }
+
+    /// Stop the audio heard after moving while stopped, if it's playing.
+    fn end_seek_preview(&mut self) {
+        if self.seek_preview.take().is_some()
+            && let Some(en) = self.engine.as_mut()
+        {
+            en.stop();
+            en.set_speed(1.0);
+        }
+    }
+
+    /// After the cursor moved from `from` to `to` while stopped: play a
+    /// short piece at `to`, or scrub across what was passed over (Settings).
+    fn seek_preview(&mut self, from: usize, to: usize) {
+        self.end_seek_preview();
+        if !self.settings.seek_audio {
+            return;
+        }
+        let (Some(doc), Some(en)) = (&self.doc, self.engine.as_mut()) else { return };
+        let rate = doc.rate() as f64;
+        let len = doc.len();
+        let dur = (self.settings.seek_audio_ms as f64 / 1000.0 * rate).max(1.0);
+        en.set_processor(None);
+        let stop_at = match self.settings.seek_audio_mode {
+            SeekAudio::Snippet => {
+                let end = (to + dur as usize).min(len);
+                if end <= to {
+                    return;
+                }
+                en.play(to, to..end, false);
+                None
+            }
+            SeekAudio::Scrub => {
+                let Some((start, speed)) = scrub_plan(from, to, dur) else { return };
+                let start = start.min(len);
+                if to > from {
+                    en.play(start, start..to, false);
+                    en.set_speed(speed);
+                    None
+                } else {
+                    en.play(start, 0..len, false);
+                    en.set_speed(-speed);
+                    let secs = (start - to) as f64 / (speed * rate);
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(secs))
+                }
+            }
+        };
+        self.seek_preview = Some(SeekPreview { stop_at });
+    }
+
+    /// Slash: turn hearing the audio when moving while stopped on or off.
+    pub fn toggle_seek_audio(&mut self) {
+        self.settings.seek_audio = !self.settings.seek_audio;
+        let _ = self.settings.save();
+        if !self.settings.seek_audio {
+            self.end_seek_preview();
+        }
+        let msg = match (self.settings.seek_audio, self.settings.seek_audio_mode) {
+            (false, _) => "Seek audio off",
+            (true, SeekAudio::Snippet) => "Seek audio on",
+            (true, SeekAudio::Scrub) => "Scrubbing on",
+        };
+        self.say(msg);
+    }
+
+    // ---- channels ----
+
+    /// Give the engine the channel selection and how unselected channels
+    /// play.
+    fn sync_channels(&mut self) {
+        let mask = self.doc.as_ref().map_or(ChannelMask::ALL, Document::channel_mask);
+        let mode = self.settings.channel_playback;
+        if let Some(en) = self.engine.as_mut() {
+            en.set_channels(mask, mode);
+        }
+    }
+
+    /// Tab / Shift+Tab (Sound Forge): step the channel selection through
+    /// the channels, and say which are selected now.
+    pub fn cycle_channels(&mut self, forward: bool) {
+        if !self.need_doc() {
+            return;
+        }
+        let d = self.doc.as_mut().unwrap();
+        if d.channels() < 2 {
+            self.say("Mono");
+            return;
+        }
+        d.cycle_channels(forward);
+        self.channels_changed();
+    }
+
+    pub fn set_channel_mask(&mut self, mask: ChannelMask) {
+        if !self.need_doc() {
+            return;
+        }
+        self.doc.as_mut().unwrap().set_channel_mask(mask);
+        self.channels_changed();
+    }
+
+    fn channels_changed(&mut self) {
+        self.sync_channels();
+        self.update_status();
+        let msg = self.channels_text();
+        self.say(&msg);
+    }
+
+    /// "Left", "Both channels", "Channels 1 and 3".
+    pub fn channels_text(&self) -> String {
+        self.doc.as_ref().map_or_else(String::new, |d| d.channel_mask().describe(d.channels()))
     }
 
     /// Require an open document; announce if there isn't one.
@@ -502,6 +689,7 @@ impl App {
             None => Audio::silence(44100, 2, 0),
         };
         en.set_source(Arc::new(audio));
+        self.sync_channels();
     }
 
     /// Add `doc` to the open sounds and make it current.
@@ -556,6 +744,7 @@ impl App {
     /// current: playback, scanning, an effect preview, the selection that
     /// playback was following.
     fn leave_current(&mut self) {
+        self.seek_preview = None;
         self.scan = None;
         self.play_sel = None;
         if let Some(en) = self.engine.as_mut() {
@@ -677,7 +866,10 @@ impl App {
         let sel = doc.selection();
         let pos = self.fmt(self.here());
         let s0 = format!("Position {pos} of {}", self.fmt(doc.len()));
-        let s1 = format!("Selection {} to {} ({})", self.fmt(sel.start), self.fmt(sel.end), self.fmt(sel.len()));
+        let mut s1 = format!("Selection {} to {} ({})", self.fmt(sel.start), self.fmt(sel.end), self.fmt(sel.len()));
+        if !doc.all_channels() {
+            s1 = format!("{s1}, {}", doc.channel_mask().describe(doc.channels()));
+        }
         let s2 = format!("Zoom {}", time::describe_step(ZOOM_LEVELS[self.zoom]));
         self.frame.set_status_text(&s0, 0);
         self.frame.set_status_text(&s1, 1);
@@ -734,6 +926,7 @@ impl App {
         }
         let follows = matches!(mode, PlayMode::Selection | PlayMode::LoopSelection) && region == doc.selection().range();
         self.play_sel = follows.then(|| region.clone());
+        self.seek_preview = None;
         if let Some(en) = self.engine.as_mut() {
             en.set_processor(None);
             en.play(from, region, looping);
@@ -750,7 +943,7 @@ impl App {
     /// (the cursor isn't moved), so Space again replays the same spot; Enter
     /// is the one that carries on from where you are.
     pub fn play_stop(&mut self) {
-        match self.engine.as_ref().map(|e| e.state()) {
+        match self.engine.as_ref().map(|_| self.play_state()) {
             Some(PlayState::Playing) => self.stop_with(false),
             // Paused (e.g. with Enter): carry on from where it paused.
             Some(PlayState::Paused) => {
@@ -765,7 +958,7 @@ impl App {
     /// Space (default) and Enter (in "play and stop" mode): pause while
     /// playing, resume while paused, play from the cursor when stopped.
     pub fn toggle_play(&mut self) {
-        match self.engine.as_ref().map(|e| e.state()) {
+        match self.engine.as_ref().map(|_| self.play_state()) {
             Some(PlayState::Playing | PlayState::Paused) => self.pause(),
             _ => self.play(PlayMode::FromCursor),
         }
@@ -779,6 +972,7 @@ impl App {
     /// Stop playback; `moves` puts the cursor where playback stopped.
     fn stop_with(&mut self, moves: bool) {
         self.scan = None;
+        self.end_seek_preview();
         let was = self.is_playing();
         let pos = self.here();
         if let Some(en) = self.engine.as_mut() {
@@ -818,6 +1012,7 @@ impl App {
     }
 
     pub fn pause(&mut self) {
+        self.end_seek_preview();
         let Some(en) = self.engine.as_mut() else { return };
         match en.state() {
             PlayState::Playing => {
@@ -835,6 +1030,7 @@ impl App {
         if !self.need_doc() || self.scan.is_some() {
             return;
         }
+        self.end_seek_preview();
         let resume = self.is_playing();
         if !resume {
             let cursor = self.doc.as_ref().unwrap().cursor();
@@ -895,7 +1091,9 @@ impl App {
                 en.seek(f);
             }
         } else {
+            let from = self.doc.as_ref().unwrap().cursor();
             self.doc.as_mut().unwrap().set_cursor(f);
+            self.seek_preview(from, f);
         }
         if !quiet {
             let t = self.fmt(f);
@@ -1223,6 +1421,10 @@ impl App {
                 notes.push(format!("Could not save shortcuts: {e}"));
             }
         }
+        self.sync_channels();
+        if !s.seek_audio {
+            self.end_seek_preview();
+        }
         self.update_play_labels();
         let failed_save = s.save().err();
         // Enable speech last so turning it on is confirmed aloud, and turning
@@ -1328,7 +1530,7 @@ impl App {
                 }
             }
             5 => format!(
-                "{}{}, {}, {} hertz, {}",
+                "{}{}, {}, {} hertz, {}{}",
                 self.current_name(),
                 if d.modified { ", modified" } else { "" },
                 self.fmt(d.len()),
@@ -1337,6 +1539,11 @@ impl App {
                     1 => "mono".to_string(),
                     2 => "stereo".to_string(),
                     n => format!("{n} channels"),
+                },
+                if d.all_channels() {
+                    String::new()
+                } else {
+                    format!(", {} selected", d.channel_mask().describe(d.channels()))
                 },
             ),
             _ => {
