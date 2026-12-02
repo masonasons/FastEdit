@@ -649,6 +649,14 @@ const SOUNDFORGE: &[(&str, &[&str])] = &[
     ("keys_help", &["F1"]),
 ];
 
+/// (preset, command, keys) that an older version of a preset bound and has
+/// since given to a newer command. A saved keys.ini from then still has
+/// them; on load they move to the newer command (see `Keymap::parse`).
+const MOVED_DEFAULTS: &[(&str, &str, &[&str])] = &[
+    // Sound Forge's S and / toggle the selection; they first meant Select None.
+    ("soundforge", "select_none", &["S", "/"]),
+];
+
 // ------------------------------------------------------------------ keymap
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -736,15 +744,34 @@ impl Keymap {
         }
         // Commands added since the file was saved get their preset keys,
         // unless the user has since given those keys to something else.
+        // Keys an older version of the preset gave to another command were
+        // never the user's choice, so those move to the new command.
         for (cmd, keys) in Self::table(&k.preset) {
             if k.binds.contains_key(*cmd) {
                 continue;
             }
-            let free: Vec<Combo> =
-                keys.iter().filter_map(|s| Combo::parse(s)).filter(|c| k.command_for(*c).is_none()).collect();
-            k.binds.insert(cmd.to_string(), free);
+            let mut got = Vec::new();
+            for combo in keys.iter().filter_map(|s| Combo::parse(s)) {
+                match k.command_for(combo).map(str::to_string) {
+                    None => got.push(combo),
+                    Some(other) if Self::was_default(&k.preset, &other, combo) => {
+                        k.remove(&other, combo);
+                        got.push(combo);
+                    }
+                    Some(_) => {}
+                }
+            }
+            k.binds.insert(cmd.to_string(), got);
         }
         k
+    }
+
+    /// Whether an older version of `preset` bound `combo` to `cmd` (keys
+    /// that have since moved to a newer command).
+    fn was_default(preset: &str, cmd: &str, combo: Combo) -> bool {
+        MOVED_DEFAULTS
+            .iter()
+            .any(|(p, c, keys)| *p == preset && *c == cmd && keys.iter().any(|s| Combo::parse(s) == Some(combo)))
     }
 
     pub fn to_text(&self) -> String {
@@ -869,6 +896,25 @@ mod tests {
         assert!(k.keys("reopen_effect").is_empty());
         // Commands the file does mention keep exactly what it says.
         assert_eq!(k.keys("play1").len(), 1);
+    }
+
+    #[test]
+    fn old_sound_forge_maps_get_s_back_as_the_selection_toggle() {
+        // Saved when the Sound Forge preset bound S and / to Select None,
+        // before Clear or Restore the Selection existed.
+        let old = "preset = soundforge\nselect_none = S | /\nselect_all = Ctrl+A\n";
+        let k = Keymap::parse(old);
+        for key in ["S", "/"] {
+            assert_eq!(k.command_for(Combo::parse(key).unwrap()), Some("select_toggle"), "{key}");
+        }
+        assert!(k.keys("select_none").is_empty());
+        // Once the file knows select_toggle, the user's choice stands.
+        let chosen = "preset = soundforge\nselect_none = S\nselect_toggle = /\n";
+        let k = Keymap::parse(chosen);
+        assert_eq!(k.command_for(Combo::parse("S").unwrap()), Some("select_none"));
+        // And it's only for the preset that had it.
+        let gw = Keymap::parse("preset = goldwave\nselect_none = S\n");
+        assert_eq!(gw.command_for(Combo::parse("S").unwrap()), Some("select_none"));
     }
 
     #[test]
