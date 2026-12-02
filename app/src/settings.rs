@@ -144,6 +144,8 @@ pub struct Settings {
     pub channel_playback: ChannelPlayback,
     /// Hear the audio when moving while stopped (toggled with Slash).
     pub seek_audio: bool,
+    /// Also when moving the start and finish markers.
+    pub seek_audio_markers: bool,
     pub seek_audio_mode: SeekAudio,
     /// How long that audio lasts.
     pub seek_audio_ms: u32,
@@ -208,6 +210,7 @@ impl Default for Settings {
             // You hear what you've selected (as in GoldWave).
             channel_playback: ChannelPlayback::MuteUnselected,
             seek_audio: false,
+            seek_audio_markers: false,
             seek_audio_mode: SeekAudio::Snippet,
             seek_audio_ms: 150,
         }
@@ -281,6 +284,7 @@ impl Settings {
                     }
                 }
                 "seek_audio" => s.seek_audio = v == "true",
+                "seek_audio_markers" => s.seek_audio_markers = v == "true",
                 "seek_audio_mode" => {
                     s.seek_audio_mode = SeekAudio::ALL.into_iter().find(|m| m.key() == v).unwrap_or_default();
                 }
@@ -304,7 +308,7 @@ impl Settings {
              speech = {}\nspeech_backend = {}\nspeak_while_seeking = {}\nspeak_on_stop = {}\nspeak_marker_nudge = {}\nspeak_on_pause = {}\nspeak_speed = {}\ntime_format = {tf}\n\
              undo_limit = {}\nsave_format = {wf}\ndefault_zoom = {}\n\
              check_updates = {}\nupdate_channel = {}\n\
-             channel_playback = {}\nseek_audio = {}\nseek_audio_mode = {}\nseek_audio_ms = {}\n",
+             channel_playback = {}\nseek_audio = {}\nseek_audio_markers = {}\nseek_audio_mode = {}\nseek_audio_ms = {}\n",
             self.play[0].key(),
             self.play[1].key(),
             self.play[2].key(),
@@ -328,6 +332,7 @@ impl Settings {
             self.update_channel.key(),
             CHANNEL_PLAYBACK.iter().find(|c| c.0 == self.channel_playback).map_or("all", |c| c.1),
             self.seek_audio,
+            self.seek_audio_markers,
             self.seek_audio_mode.key(),
             self.seek_audio_ms,
         );
@@ -435,6 +440,8 @@ pub fn show() {
         CHANNEL_PLAYBACK.iter().position(|c| c.0 == cur.channel_playback).unwrap_or(0),
     );
     let seek_audio = p.checkbox("Hear the audio when moving while stopped", cur.seek_audio);
+    let seek_markers =
+        p.checkbox("Also when moving the start and finish markers", cur.seek_audio_markers);
     let seek_labels = strings(SeekAudio::ALL.iter().map(|m| m.label()));
     let seek_mode = p.choice(
         "When moving while stopped, play",
@@ -575,6 +582,7 @@ pub fn show() {
             update_channel: Channel::ALL[sel(&channel)],
             channel_playback: CHANNEL_PLAYBACK[sel(&chan_play)].0,
             seek_audio: seek_audio.is_checked(),
+            seek_audio_markers: seek_markers.is_checked(),
             seek_audio_mode: SeekAudio::ALL[sel(&seek_mode)],
             seek_audio_ms: (seek_ms.value().round() as u32).clamp(SEEK_MS.0, SEEK_MS.1),
         };
@@ -593,6 +601,11 @@ mod tests {
     #[test]
     fn selected_channels_are_all_you_hear_by_default() {
         assert_eq!(Settings::default().channel_playback, ChannelPlayback::MuteUnselected);
+    }
+
+    #[test]
+    fn marker_seek_audio_is_off_by_default() {
+        assert!(!Settings::default().seek_audio_markers);
     }
 
     #[test]

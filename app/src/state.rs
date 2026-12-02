@@ -569,9 +569,23 @@ impl App {
         }
     }
 
+    /// After a marker moved from `from` to `to` (Settings: "Also when moving
+    /// the start and finish markers"). For the finish marker the short piece
+    /// ends at it, so you hear what the selection now ends on.
+    fn marker_preview(&mut self, from: usize, to: usize, finish: bool) {
+        if self.settings.seek_audio_markers && !self.is_playing() {
+            self.seek_preview_at(from, to, finish);
+        }
+    }
+
     /// After the cursor moved from `from` to `to` while stopped: play a
     /// short piece at `to`, or scrub across what was passed over (Settings).
     fn seek_preview(&mut self, from: usize, to: usize) {
+        self.seek_preview_at(from, to, false);
+    }
+
+    /// `ends_here`: the short piece ends at `to` instead of starting there.
+    fn seek_preview_at(&mut self, from: usize, to: usize, ends_here: bool) {
         self.end_seek_preview();
         if !self.settings.seek_audio {
             return;
@@ -583,11 +597,15 @@ impl App {
         en.set_processor(None);
         let stop_at = match self.settings.seek_audio_mode {
             SeekAudio::Snippet => {
-                let end = (to + dur as usize).min(len);
-                if end <= to {
+                let (start, end) = if ends_here {
+                    (to.saturating_sub(dur as usize), to.min(len))
+                } else {
+                    (to, (to + dur as usize).min(len))
+                };
+                if end <= start {
                     return;
                 }
-                en.play(to, to..end, false);
+                en.play(start, start..end, false);
                 None
             }
             SeekAudio::Scrub => {
@@ -1142,7 +1160,12 @@ impl App {
             return;
         }
         let delta = self.amount_frames(amount);
-        self.doc.as_mut().unwrap().extend_selection(delta);
+        let d = self.doc.as_mut().unwrap();
+        let from = d.cursor();
+        d.extend_selection(delta);
+        // The cursor is the edge that moved.
+        let (to, sel) = (d.cursor(), d.selection());
+        self.marker_preview(from, to, !sel.is_empty() && to == sel.end);
         if self.settings.speak_marker_nudge {
             let len = self.doc.as_ref().unwrap().selection().len();
             let msg = format!("Selection {}", self.fmt(len));
@@ -1294,6 +1317,7 @@ impl App {
         } else {
             d.set_selection(at, sel.end);
         }
+        self.marker_preview(if finish { sel.end } else { sel.start }, at, finish);
         let msg = format!("{} {}", if finish { "Finish" } else { "Start" }, self.fmt(at));
         self.update_status();
         self.say(&msg);
@@ -1456,8 +1480,10 @@ impl App {
         }
         let h = self.here();
         let d = self.doc.as_mut().unwrap();
+        let from = d.selection().start;
         d.set_start(h);
         let sel = d.selection();
+        self.marker_preview(from, sel.start, false);
         let msg = format!("Start {}, selection {}", self.fmt(sel.start), self.fmt(sel.len()));
         self.say(&msg);
         self.update_status();
@@ -1469,8 +1495,10 @@ impl App {
         }
         let h = self.here();
         let d = self.doc.as_mut().unwrap();
+        let from = d.selection().end;
         d.set_end(h);
         let sel = d.selection();
+        self.marker_preview(from, sel.end, true);
         let msg = format!("Finish {}, selection {}", self.fmt(sel.end), self.fmt(sel.len()));
         self.say(&msg);
         self.update_status();
@@ -1487,6 +1515,7 @@ impl App {
         let sel = d.selection();
         let f = (sel.start as isize + steps * step).clamp(0, sel.end as isize) as usize;
         d.set_selection(f, sel.end);
+        self.marker_preview(sel.start, f, false);
         if self.settings.speak_marker_nudge {
             let msg = format!("Start {}", self.fmt(f));
             self.say(&msg);
@@ -1505,6 +1534,7 @@ impl App {
         let sel = d.selection();
         let f = (sel.end as isize + steps * step).clamp(sel.start as isize, d.len() as isize) as usize;
         d.set_selection(sel.start, f);
+        self.marker_preview(sel.end, f, true);
         if self.settings.speak_marker_nudge {
             let msg = format!("Finish {}", self.fmt(f));
             self.say(&msg);

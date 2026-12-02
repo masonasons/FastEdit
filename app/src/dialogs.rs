@@ -168,23 +168,65 @@ pub fn new_sound() {
     }
 }
 
+/// A marker position as text: a clock time, or a plain sample number.
+fn format_position(frames: usize, rate: u32, samples: bool) -> String {
+    if samples { frames.to_string() } else { time::format_clock(frames as f64 / rate as f64) }
+}
+
+/// Read a marker position: in samples mode a plain number is samples; any
+/// mode also takes the other forms parse_time knows (1:23.5, 83.5s, 500ms,
+/// 12345 samples).
+fn parse_position(text: &str, rate: u32, samples: bool) -> Option<usize> {
+    if samples && let Ok(n) = text.trim().parse::<usize>() {
+        return Some(n);
+    }
+    parse_time(text, rate)
+}
+
+/// Edit > Set Markers: type the start and finish, as times or (GoldWave's
+/// "sample based range") sample numbers.
 pub fn set_markers() {
-    let Some((f, rate, sel)) = with(|s| (s.frame, s.rate(), s.doc.as_ref().map(|d| d.selection()))) else { return };
+    let Some((f, rate, sel, fmt)) =
+        with(|s| (s.frame, s.rate(), s.doc.as_ref().map(|d| d.selection()), s.settings.time_format))
+    else {
+        return;
+    };
     let Some(sel) = sel else {
         with(|s| s.say("No sound open"));
         return;
     };
-    let clock = |fr: usize| time::format_clock(fr as f64 / rate as f64);
+    let in_samples = fmt == time::TimeFormat::Samples;
     let form = Form::new(&f, "Set Markers");
-    let start = form.text("Start", &clock(sel.start));
-    let end = form.text("Finish", &clock(sel.end));
+    let units = form.choice("Positions in", &["Time", "Samples"], in_samples as usize);
+    let start = form.text("Start", &format_position(sel.start, rate, in_samples));
+    let end = form.text("Finish", &format_position(sel.end, rate, in_samples));
     form.finish_layout(&[]);
+    // Switching units rewrites what's typed in the new units.
+    let samples = std::rc::Rc::new(std::cell::Cell::new(in_samples));
+    {
+        let samples = samples.clone();
+        units.on_selection_changed(move |_| {
+            let now = units.get_selection() == Some(1);
+            let was = samples.replace(now);
+            if now != was {
+                for field in [start, end] {
+                    if let Some(fr) = parse_position(&field.get_value(), rate, was) {
+                        field.set_value(&format_position(fr, rate, now));
+                    }
+                }
+            }
+        });
+    }
+    start.set_focus();
     loop {
         if !form.show() {
             return;
         }
-        let (Some(a), Some(b)) = (parse_time(&start.get_value(), rate), parse_time(&end.get_value(), rate)) else {
-            invalid("Enter times like 1:23.5, 83.5s or 500ms", &start);
+        let s = samples.get();
+        let (Some(a), Some(b)) = (parse_position(&start.get_value(), rate, s), parse_position(&end.get_value(), rate, s))
+        else {
+            let msg = if s { "Enter sample numbers like 44100" } else { "Enter times like 1:23.5, 83.5s or 500ms" };
+            invalid(msg, &start);
             continue;
         };
         with(|s| {
@@ -563,4 +605,26 @@ pub fn about() {
         .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconInformation)
         .build()
         .show_modal();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_position, parse_position};
+
+    #[test]
+    fn marker_positions_in_time_or_samples() {
+        // Samples mode: plain numbers are samples.
+        assert_eq!(parse_position("44100", 44100, true), Some(44100));
+        assert_eq!(format_position(44100, 44100, true), "44100");
+        // Time mode: a plain number is seconds.
+        assert_eq!(parse_position("2", 44100, false), Some(88200));
+        assert_eq!(format_position(66150, 44100, false), "0:01.500");
+        // Either mode takes the other forms too.
+        assert_eq!(parse_position("1.5s", 44100, true), Some(66150));
+        assert_eq!(parse_position("300 samples", 44100, false), Some(300));
+        assert_eq!(parse_position("banana", 44100, true), None);
+        // Switching units round-trips.
+        let fr = parse_position(&format_position(12345, 48000, true), 48000, true).unwrap();
+        assert_eq!(fr, 12345);
+    }
 }

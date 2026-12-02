@@ -316,6 +316,14 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, &Window, Help.
   `state::scrub_plan`, tested). `App.seek_preview` marks it so the
   transport still counts as stopped (`play_state()`); backward scrubs stop
   on a deadline from the 40 ms tick.
+- "Also when moving the start and finish markers" (off by default; needs
+  seek audio on): marker nudges, `[`/`]`, marker-to commands and Sound
+  Forge's selection extending go through `marker_preview`. For the finish
+  marker the short piece ends at the marker.
+- Set Markers has "Positions in: Time / Samples" (GoldWave's time/sample
+  based range; starts in samples when the time format is Samples) and
+  converts the fields on switching (`dialogs::parse_position` /
+  `format_position`, tested).
 - Mix dialog has "Original audio volume (dB)" (`MixOptions::original_gain`,
   applied under the mixed part, selected channels only).
 
