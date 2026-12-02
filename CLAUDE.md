@@ -303,9 +303,9 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, &Window, Help.
   `replace_range` (effects, generators) takes full-channel audio and uses
   only the selected channels; `mix_result` only adds into them.
 - Engine `set_channels(mask, ChannelPlayback)`: effect previews put the
-  unselected channels back dry after the processor; playback can play all
-  (default), mute unselected (GoldWave's default) or solo the selection
-  (Settings > Playback). Offline previews use `Document::keep_unselected`.
+  unselected channels back dry after the processor; playback mutes
+  unselected channels (default, as the user wants: you hear only what's
+  selected), plays all, or solos the selection (Settings > Playback). Offline previews use `Document::keep_unselected`.
 
 ## Seek audio
 

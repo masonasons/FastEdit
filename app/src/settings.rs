@@ -177,8 +177,8 @@ impl SeekAudio {
 }
 
 const CHANNEL_PLAYBACK: [(ChannelPlayback, &str, &str); 3] = [
-    (ChannelPlayback::All, "all", "Play them as usual"),
     (ChannelPlayback::MuteUnselected, "mute", "Mute them"),
+    (ChannelPlayback::All, "all", "Play them as usual"),
     (ChannelPlayback::Solo, "solo", "Play only the selected channels, in every speaker"),
 ];
 
@@ -205,7 +205,8 @@ impl Default for Settings {
             check_updates: true,
             // Only the rolling development build is published so far.
             update_channel: Channel::Development,
-            channel_playback: ChannelPlayback::All,
+            // You hear what you've selected (as in GoldWave).
+            channel_playback: ChannelPlayback::MuteUnselected,
             seek_audio: false,
             seek_audio_mode: SeekAudio::Snippet,
             seek_audio_ms: 150,
@@ -588,6 +589,11 @@ pub fn show() {
 mod tests {
     use super::*;
     use fastedit_core::Audio;
+
+    #[test]
+    fn selected_channels_are_all_you_hear_by_default() {
+        assert_eq!(Settings::default().channel_playback, ChannelPlayback::MuteUnselected);
+    }
 
     #[test]
     fn play_modes_resolve() {
