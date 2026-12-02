@@ -310,6 +310,7 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
         ("save_as", "Save as", "File", Menu(ids::SAVE_AS)),
         ("save_selection_as", "Save selection as", "File", Menu(ids::SAVE_SELECTION_AS)),
         ("close", "Close the sound", "File", Menu(ids::CLOSE)),
+        ("close_all", "Close all sounds", "File", Menu(ids::CLOSE_ALL)),
         ("exit", "Exit", "File", Menu(ids::EXIT)),
         ("undo", "Undo", "Edit", Menu(ids::UNDO)),
         ("redo", "Redo", "Edit", Menu(ids::REDO)),
@@ -317,6 +318,7 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
         ("copy", "Copy", "Edit", Menu(ids::COPY)),
         ("paste", "Paste", "Edit", Menu(ids::PASTE)),
         ("mix_paste", "Mix paste", "Edit", Menu(ids::MIX_PASTE)),
+        ("paste_new", "Paste as a new sound", "Edit", Menu(ids::PASTE_NEW)),
         ("paste_at_beginning", "Paste at the beginning", "Edit", Key(PasteAtBeginning)),
         ("paste_at_end", "Paste at the end", "Edit", Key(PasteAtEnd)),
         ("paste_at_finish", "Paste at the finish marker", "Edit", Key(PasteAtFinish)),
@@ -412,7 +414,19 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
         ("reopen_effect", "Reopen last effect", "Effects", Menu(ids::REOPEN_EFFECT)),
         ("settings", "Settings", "Options", Menu(ids::SETTINGS)),
         ("keymap", "Keyboard shortcuts", "Options", Menu(ids::KEYMAP)),
+        ("next_sound", "Next sound", "Window", Menu(ids::NEXT_SOUND)),
+        ("prev_sound", "Previous sound", "Window", Menu(ids::PREV_SOUND)),
+        ("sound1", "Switch to sound 1", "Window", Menu(ids::SOUND_BASE)),
+        ("sound2", "Switch to sound 2", "Window", Menu(ids::SOUND_BASE + 1)),
+        ("sound3", "Switch to sound 3", "Window", Menu(ids::SOUND_BASE + 2)),
+        ("sound4", "Switch to sound 4", "Window", Menu(ids::SOUND_BASE + 3)),
+        ("sound5", "Switch to sound 5", "Window", Menu(ids::SOUND_BASE + 4)),
+        ("sound6", "Switch to sound 6", "Window", Menu(ids::SOUND_BASE + 5)),
+        ("sound7", "Switch to sound 7", "Window", Menu(ids::SOUND_BASE + 6)),
+        ("sound8", "Switch to sound 8", "Window", Menu(ids::SOUND_BASE + 7)),
+        ("sound9", "Switch to sound 9", "Window", Menu(ids::SOUND_BASE + 8)),
         ("keys_help", "Keyboard help", "Help", Menu(ids::KEYS_HELP)),
+        ("check_updates", "Check for updates", "Help", Menu(ids::CHECK_UPDATES)),
         ("about", "About FastEdit", "Help", Menu(ids::ABOUT)),
     ]
 }
@@ -459,12 +473,14 @@ const GOLDWAVE: &[(&str, &[&str])] = &[
     ("save", &["Ctrl+S"]),
     ("save_as", &["Ctrl+Shift+S"]),
     ("close", &["Ctrl+F4"]),
+    ("close_all", &["Ctrl+Shift+F4"]),
     ("exit", &["Alt+F4"]),
     ("undo", &["Ctrl+Z"]),
     ("redo", &["Ctrl+Y"]),
     ("cut", &["Ctrl+X"]),
     ("copy", &["Ctrl+C"]),
     ("paste", &["Ctrl+V"]),
+    ("paste_new", &["Ctrl+P"]),
     ("mix_paste", &["Ctrl+M"]),
     ("delete", &["Delete"]),
     ("trim", &["Ctrl+T"]),
@@ -531,6 +547,8 @@ const GOLDWAVE: &[(&str, &[&str])] = &[
     ("speak_info", &["5"]),
     ("speak_peak", &["6"]),
     ("settings", &["Ctrl+,", "F11"]),
+    ("next_sound", &["Ctrl+Tab", "Ctrl+F6"]),
+    ("prev_sound", &["Ctrl+Shift+Tab", "Ctrl+Shift+F6"]),
     ("keys_help", &["F1"]),
 ];
 
@@ -549,6 +567,7 @@ const SOUNDFORGE: &[(&str, &[&str])] = &[
     ("cut", &["Ctrl+X"]),
     ("copy", &["Ctrl+C", "Ctrl+Insert"]),
     ("paste", &["Ctrl+V", "Shift+Insert"]),
+    ("paste_new", &["Ctrl+E"]),
     ("mix_paste", &["Ctrl+M"]),
     ("delete", &["Delete"]),
     ("trim", &["Ctrl+T"]),
@@ -611,6 +630,8 @@ const SOUNDFORGE: &[(&str, &[&str])] = &[
     ("speak_info", &["5", "Alt+Enter"]),
     ("speak_peak", &["6"]),
     ("settings", &["Ctrl+,"]),
+    ("next_sound", &["Ctrl+Tab", "Ctrl+F6"]),
+    ("prev_sound", &["Ctrl+Shift+Tab", "Ctrl+Shift+F6"]),
     ("keys_help", &["F1"]),
 ];
 
@@ -818,6 +839,33 @@ mod tests {
         assert!(k.keys("reopen_effect").is_empty());
         // Commands the file does mention keep exactly what it says.
         assert_eq!(k.keys("play1").len(), 1);
+    }
+
+    #[test]
+    fn both_presets_switch_sounds_and_paste_new() {
+        let key = |k: &Keymap, s: &str| k.command_for(Combo::parse(s).unwrap()).map(str::to_string);
+        for name in ["goldwave", "soundforge"] {
+            let k = Keymap::preset(name);
+            for (combo, cmd) in [
+                ("Ctrl+Tab", "next_sound"),
+                ("Ctrl+F6", "next_sound"),
+                ("Ctrl+Shift+Tab", "prev_sound"),
+                ("Ctrl+Shift+F6", "prev_sound"),
+            ] {
+                assert_eq!(key(&k, combo).as_deref(), Some(cmd), "{name}: {combo}");
+            }
+        }
+        let gw = Keymap::preset("goldwave");
+        assert_eq!(key(&gw, "Ctrl+P").as_deref(), Some("paste_new"));
+        assert_eq!(key(&gw, "Ctrl+Shift+F4").as_deref(), Some("close_all"));
+        assert_eq!(key(&gw, "Ctrl+E").as_deref(), Some("paste_at_end"));
+        let sf = Keymap::preset("soundforge");
+        assert_eq!(key(&sf, "Ctrl+E").as_deref(), Some("paste_new"));
+        assert!(sf.keys("close_all").is_empty());
+        // A keys.ini saved before these commands existed gains them.
+        let old = Keymap::parse("preset = goldwave\nsave = Ctrl+S\n");
+        assert_eq!(key(&old, "Ctrl+Tab").as_deref(), Some("next_sound"));
+        assert_eq!(key(&old, "Ctrl+P").as_deref(), Some("paste_new"));
     }
 
     #[test]

@@ -139,10 +139,8 @@ fn invalid(msg: &str, field: &dyn WxWidget) {
     field.set_focus();
 }
 
+/// File > New: a silent sound, added alongside the open ones.
 pub fn new_sound() {
-    if !crate::state::confirm_discard() {
-        return;
-    }
     let Some(f) = frame() else { return };
     let rates = ["8000", "11025", "16000", "22050", "32000", "44100", "48000", "88200", "96000", "176400", "192000"];
     let form = Form::new(&f, "New Sound");
@@ -160,7 +158,7 @@ pub fn new_sound() {
             Some(frames) => {
                 let doc = Document::new(Audio::silence(r, ch, frames), None);
                 with(|s| {
-                    s.set_doc(doc);
+                    s.add_doc(doc);
                     s.say("New sound");
                 });
                 return;

@@ -6,6 +6,7 @@ members = [
     "crates/fastedit-engine",
     "crates/fastedit-speech",
     "app",
+    "xtask",
 ]
 default-members = ["app"]
 

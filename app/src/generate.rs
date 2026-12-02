@@ -37,7 +37,7 @@ pub fn place(name: &str, audio: Audio, placement: Placement) {
         }
         let Some(d) = s.doc.as_mut() else {
             let secs = audio.len() as f64 / audio.rate() as f64;
-            s.set_doc(Document::new(audio, None));
+            s.add_doc(Document::new(audio, None));
             s.say(&format!("{name}: new sound, {secs:.1} seconds"));
             return;
         };

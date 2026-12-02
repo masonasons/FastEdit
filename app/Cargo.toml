@@ -15,6 +15,9 @@ fastedit-dsp.workspace = true
 fastedit-engine.workspace = true
 fastedit-speech.workspace = true
 wxdragon = { version = "0.9.25", default-features = false }
+# Auto-updater (accessware): checks GitHub releases, verifies minisign
+# signatures, installs and relaunches.
+ship-shape = "0.6"
 
 [build-dependencies]
-embed-manifest = "1.4"
+shipfitter = { version = "0.2.6", features = ["windows-resources"] }

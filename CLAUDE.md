@@ -17,7 +17,8 @@ checked).
 | `fastedit-dsp::fastplay` | `crates/fastedit-dsp/src/fastplay/` | Rust ports of **FastPlay**'s effects (the user's own player, source at `C:\stuff\fastplay`): `reverb.rs` (Simple FDN reverb), `efx.rs` (Advanced/EFX "Room Reverb"), `basic.rs` (echo, EQ, compressor, Auto Gain, Reduce Vocals, stereo width), `dsp.rs` (shared helpers). |
 | `fastedit-engine` | `crates/fastedit-engine` | Playback via cpal. UI thread → audio callback over a wait-free `rtrb` queue (`Cmd`); the callback never locks or allocates; retired objects come back through a garbage queue. `examples/play.rs` plays a file on the real device. |
 | `fastedit-speech` | `crates/fastedit-speech` | Speech/braille through **Prism** (`prismer` crate, statically linked). |
-| `fastedit` (app) | `app` | wxDragon (wxWidgets) UI. `state.rs` (App state, menus, transport, editing), `keys.rs` (keyboard model + menu dispatch), `settings.rs` (Settings model, ini persistence, Ctrl+Comma dialog), `effect_dialog.rs` (generic effect/generator dialog with presets and live preview), `effects_menu.rs` (GoldWave-style Effect menu layout), `generate.rs` (placing generated audio: insert / replace selection / mix, or a new sound), `tts.rs` (Tools > Text to Speech), `number.rs` (accessible number field), `dialogs.rs` (small forms, keyboard help). |
+| `fastedit` (app) | `app` | wxDragon (wxWidgets) UI. `state.rs` (App state, menus, transport, editing), `keys.rs` (keyboard model + menu dispatch), `settings.rs` (Settings model, ini persistence, Ctrl+Comma dialog), `effect_dialog.rs` (generic effect/generator dialog with presets and live preview), `effects_menu.rs` (GoldWave-style Effect menu layout), `generate.rs` (placing generated audio: insert / replace selection / mix, or a new sound), `tts.rs` (Tools > Text to Speech), `number.rs` (accessible number field), `dialogs.rs` (small forms, keyboard help). `build.rs` embeds the commit and, on Windows, the manifest and version resource (shipfitter). |
+| `xtask` | `xtask` | Packaging and release tasks, `cargo xtask package` / `keygen` / `verify` (accessware's **shipfitter**). See "Packaging and releases". |
 
 ## Building (Windows)
 
@@ -67,6 +68,42 @@ checked).
   `speak_to_memory` backend on Linux, so Text to Speech lists no voices.
 - The release link prints a `-Wstringop-overflow` warning from Prism's
   bundled fmt under LTO: a GCC false positive, ignore it.
+
+## Packaging and releases
+
+- `cargo xtask package` (Windows: `build.cmd xtask package`; the alias is in
+  `.cargo/config.toml`) builds release and writes the ship-shape updater's
+  asset for this platform into `dist/` (wiped first): `FastEdit.zip`
+  (`fastedit.exe` at the root), `FastEdit.tar.gz` (`fastedit`), or on macOS
+  runs `./build-mac.sh --dist` and renames its dmg to `FastEdit.dmg` (the
+  `FastEdit-macos-<arch>.zip` stays as an extra download). ship-shape's
+  `app_name` must be `"FastEdit"` to find them.
+- Signing: with `MINISIGN_KEY` (secret key file contents) and
+  `MINISIGN_PASSWORD` set, each asset gets `{asset}.minisig`; unset means
+  unsigned, quietly; a wrong key or password fails the build. CI reads them
+  from repo secrets of the same names. `cargo xtask keygen <dir>` makes
+  `fastedit.key` / `.pub` / `.password` (refuses to overwrite); never commit
+  the key or password. `cargo xtask verify <file> <pub>` checks a signature.
+- `app/build.rs` sets `FASTEDIT_COMMIT_HASH` (full, or `unknown` without
+  Git), `FASTEDIT_SHORT_HASH` (7 chars) and `FASTEDIT_IS_DEV` for `env!`,
+  watching only Git files that exist (shipfitter's own `embed_commit_info`
+  watches a missing `.git/packed-refs` here, which rebuilt the app every
+  time). On Windows it embeds the manifest (Common Controls v6, PerMonitorV2,
+  UTF-8 code page, long paths, segment heap) and the version resource via
+  shipfitter's `windows-resources`; a failure there fails the build.
+- The `latest` release notes are ship-shape Dev-channel format: one
+  `- <7-char hash> <subject>` line per commit, newest first. Any other line
+  must not start with `- `.
+- **Updater** (`app/src/updates.rs`, accessware's **ship-shape**): Help >
+  Check for Updates, plus a background check at startup (Settings > Updates:
+  on by default; channel Development = the `latest` pre-release compared by
+  commit, or Stable = version tags). The minisign **public** key is in
+  `updates.rs`; the secret key and password live outside the repo
+  (`%USERPROFILE%\.fastedit-signing`) and in the `MINISIGN_KEY` /
+  `MINISIGN_PASSWORD` repo secrets. Replacing the key means old builds can't
+  verify new releases. ship-shape force-quits 15 s after asking the app to
+  close, so unsaved sounds are asked about *before* the update is offered;
+  the close handler then skips its prompts (`updates::installing()`).
 
 ## Rules learned the hard way
 
@@ -230,12 +267,31 @@ checked).
   commands missing from the file get their preset keys if those keys are
   still free (so new commands work for existing users).
 
-Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, Help.
+Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, &Window, Help.
+
+## Multiple open sounds
+
+- `App.doc` is the **current** sound; the others wait in `App.sounds`
+  (`docs::DocList`, pure logic with unit tests: order, wrap-around, closing
+  with neighbour selection, "take.wav (2)" names, Window menu labels).
+  Store/Recall and Toggle Selection memories travel with each sound; zoom,
+  varispeed, the clipboard and Repeat Last Effect are app-wide.
+- Open (multi-select), New, Paste as New Sound (Ctrl+P GoldWave / Ctrl+E
+  Sound Forge), generators/TTS with nothing open and command-line files all
+  *add* a sound. Next/previous: Ctrl+Tab / Ctrl+F6 (Shift for previous);
+  "switch to sound N" commands are unbound by default. Close (Ctrl+F4) asks
+  about the current one; Close All (Ctrl+Shift+F4 GoldWave) and Exit ask
+  about each modified one.
+- Any change of current sound goes through `leave_current()` (stops
+  playback/scan, resets speed, drops a preview processor) and then
+  `sync_engine()`, which gives the engine an empty sound when none is open.
+- Window menu: Next/Previous, then check items at `ids::SOUND_BASE + i`
+  (current one checked), rebuilt from `refresh()` only when labels change.
 
 ## Roadmap / not done
 
 Checking the Linux app with Orca and the macOS app with VoiceOver; Linux
 Text to Speech voices; GPU waveform view for sighted collaborators;
 system clipboard; FastPlay convolution
-and 3D audio (HRTF) ports; noise reduction; recording; multiple
-files; Opus saving; effect preset saving.
+and 3D audio (HRTF) ports; noise reduction; recording; Opus saving; effect
+preset saving; a stable (tagged) release for the updater's Stable channel.

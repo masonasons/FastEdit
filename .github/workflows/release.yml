@@ -1,6 +1,12 @@
 # Build FastEdit for Windows, macOS and Linux on every push to main, run the
 # tests, and publish the results as the "latest" pre-release (replaced each
 # time). Can also be run by hand from the Actions tab.
+#
+# `cargo xtask package` writes each platform's asset under the names the
+# ship-shape updater looks for (FastEdit.zip, FastEdit.dmg, FastEdit.tar.gz)
+# and, when the MINISIGN_KEY / MINISIGN_PASSWORD secrets exist, a .minisig
+# beside each. Without them the assets are unsigned, which ship-shape refuses
+# to install, but the build still succeeds.
 name: Latest build
 
 on:
@@ -52,8 +58,11 @@ jobs:
           cache-on-failure: true
       - name: Test
         run: cargo test --workspace --release
-      - name: Build
-        run: cargo build -p fastedit --release
+      - name: Build and package (dist/FastEdit.zip)
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: cargo xtask package
       - name: Check the exe needs no Visual C++ runtime
         shell: pwsh
         run: |
@@ -62,11 +71,6 @@ jobs:
           $deps = & $dumpbin.FullName /dependents target\release\fastedit.exe | Select-String '\.dll'
           $deps
           if ($deps -match 'MSVCP|VCRUNTIME|ucrtbase') { throw 'fastedit.exe depends on the Visual C++ runtime' }
-      - name: Package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target\release\fastedit.exe dist\FastEdit-windows-x64.exe
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -128,8 +132,12 @@ jobs:
             echo "ASC_KEY_ID=$KEY_ID"
             echo "ASC_ISSUER_ID=$ISSUER_ID"
           } >> "$GITHUB_ENV"
-      - name: Build, sign, notarize and package
-        run: ./build-mac.sh --dist
+      # Runs ./build-mac.sh --dist, then renames its dmg to FastEdit.dmg.
+      - name: Build, sign, notarize and package (dist/FastEdit.dmg)
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: cargo xtask package
       - uses: actions/upload-artifact@v4
         with:
           name: macos
@@ -163,12 +171,11 @@ jobs:
           cache-on-failure: true
       - name: Test
         run: cargo test --workspace --release
-      - name: Build
-        run: cargo build -p fastedit --release
-      - name: Package
-        run: |
-          mkdir dist
-          tar -czf dist/FastEdit-linux-x64.tar.gz -C target/release fastedit
+      - name: Build and package (dist/FastEdit.tar.gz)
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: cargo xtask package
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -181,6 +188,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      # History for the release notes.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -192,13 +203,17 @@ jobs:
         run: |
           ls -l dist
           gh release delete latest --yes --cleanup-tag || true
+          # ship-shape's Dev channel reads these notes: every line starting
+          # with "- " must be a commit, newest first, as "- <7-char hash>
+          # <subject>". Other lines are ignored, so the header can't be a
+          # bullet. %h can grow past 7 characters to stay unambiguous, so cut
+          # the full hash instead.
           {
-            echo "Automatic build of ${GITHUB_SHA::7} on main."
+            echo "Automatic build of main. Windows: FastEdit.zip (the whole app; no installer needed). macOS: FastEdit.dmg or FastEdit-macos-arm64.zip (Apple silicon). Linux: FastEdit.tar.gz (needs GTK 3, PipeWire and Speech Dispatcher)."
             echo
-            echo "- Windows: FastEdit-windows-x64.exe (the whole app; no installer needed)"
-            echo "- macOS (Apple silicon): FastEdit-macos-arm64.dmg or .zip (signed and notarized)"
-            echo "- Linux: FastEdit-linux-x64.tar.gz (needs GTK 3, PipeWire and Speech Dispatcher)"
+            git log -40 --format='%H %s' | sed -E 's/^([0-9a-f]{7})[0-9a-f]* /- \1 /'
           } > notes.md
+          cat notes.md
           gh release create latest dist/* \
             --prerelease \
             --title "Latest build (${GITHUB_SHA::7})" \

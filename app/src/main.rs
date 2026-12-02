@@ -10,6 +10,7 @@
 #![windows_subsystem = "windows"]
 
 mod dialogs;
+mod docs;
 mod effect_dialog;
 mod effects_menu;
 mod generate;
@@ -22,6 +23,7 @@ mod progress;
 mod settings;
 mod state;
 mod tts;
+mod updates;
 
 use wxdragon::prelude::*;
 
@@ -31,5 +33,9 @@ fn main() {
         state::build_ui(frame);
         frame.show(true);
         frame.centre();
+        updates::after_show(&frame);
+        if let Some((true, channel)) = state::with(|s| (s.settings.check_updates, s.settings.update_channel)) {
+            updates::check(channel, false);
+        }
     });
 }

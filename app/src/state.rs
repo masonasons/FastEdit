@@ -11,13 +11,40 @@ use fastedit_engine::{Engine, State as PlayState};
 use fastedit_speech::{Priority, Speech};
 use wxdragon::prelude::*;
 
+use crate::docs::{self, DocList, Titled};
 use crate::ids;
 use crate::settings::{PlayMode, Settings};
+
+// The Window menu's "switch to sound N" ids cover exactly the sounds it lists.
+const _: () = assert!((ids::SOUND_LAST - ids::SOUND_BASE + 1) as usize == docs::MENU_MAX);
+
+/// An open sound that isn't current, with the selection memories that
+/// belong to it (they come back when it's current again).
+struct Parked {
+    doc: Document,
+    prev_sel: Option<(usize, usize)>,
+    stored_sel: Option<(usize, usize)>,
+}
+
+impl Titled for Parked {
+    fn title(&self) -> String {
+        self.doc.title()
+    }
+    fn modified(&self) -> bool {
+        self.doc.modified
+    }
+}
 
 pub struct App {
     pub frame: Frame,
     pub panel: Panel,
+    /// The current sound. The others wait in `sounds` (see `docs.rs`).
     pub doc: Option<Document>,
+    /// Every open sound, in Window-menu order.
+    sounds: DocList<Parked>,
+    /// The Window menu's sound labels as shown now, so it's only rebuilt
+    /// when they change.
+    window_menu: Vec<String>,
     pub engine: Option<Engine>,
     pub speech: Speech,
     pub settings: Settings,
@@ -105,6 +132,8 @@ pub fn build_ui(frame: Frame) {
         frame,
         panel,
         doc: None,
+        sounds: DocList::default(),
+        window_menu: Vec::new(),
         engine: engine.ok(),
         speech,
         zoom: settings.default_zoom,
@@ -136,7 +165,9 @@ pub fn build_ui(frame: Frame) {
         e.skip(true);
     });
     frame.on_close(|e: WindowEventData| {
-        if confirm_discard() {
+        // Closing to install an update: unsaved sounds were asked about
+        // before the update was offered (see updates.rs).
+        if crate::updates::installing() || confirm_discard_all() {
             with(|s| {
                 if let Some(en) = s.engine.as_mut() {
                     en.stop();
@@ -167,9 +198,10 @@ pub fn build_ui(frame: Frame) {
         s.speech.speak(&msg, Priority::Queue);
     });
 
-    // Open a file passed on the command line.
-    if let Some(path) = std::env::args_os().nth(1) {
-        open_path(PathBuf::from(path));
+    // Open the files passed on the command line.
+    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if !paths.is_empty() {
+        open_paths(paths);
     }
 }
 
@@ -206,6 +238,7 @@ fn build_menus() -> MenuBar {
         .append_item(ids::SAVE_SELECTION_AS, &l(ids::SAVE_SELECTION_AS, "Save Se&lection As..."), "Save just the selection to a file")
         .append_separator()
         .append_item(ids::CLOSE, &l(ids::CLOSE, "&Close"), "Close the sound")
+        .append_item(ids::CLOSE_ALL, &l(ids::CLOSE_ALL, "Clos&e All"), "Close every open sound")
         .append_separator()
         .append_item(ids::EXIT, &l(ids::EXIT, "E&xit"), "Quit FastEdit")
         .build();
@@ -216,6 +249,7 @@ fn build_menus() -> MenuBar {
         .append_item(ids::CUT, &l(ids::CUT, "Cu&t"), "Cut the selection")
         .append_item(ids::COPY, &l(ids::COPY, "&Copy"), "Copy the selection")
         .append_item(ids::PASTE, &l(ids::PASTE, "&Paste"), "Insert the clipboard at the cursor")
+        .append_item(ids::PASTE_NEW, &l(ids::PASTE_NEW, "Paste as Ne&w Sound"), "Make a new sound from the clipboard")
         .append_item(ids::MIX_PASTE, &l(ids::MIX_PASTE, "&Mix..."), "Mix the clipboard into the sound: position, volume, invert, fit to selection")
         .append_item(ids::DELETE, &l(ids::DELETE, "&Delete"), "Delete the selection")
         .append_item(ids::TRIM, &l(ids::TRIM, "T&rim to Selection"), "Keep only the selection")
@@ -276,8 +310,19 @@ fn build_menus() -> MenuBar {
         .append_item(ids::KEYMAP, &l(ids::KEYMAP, "&Keyboard Shortcuts..."), "Change any shortcut, or load the GoldWave or Sound Forge layout")
         .build();
 
+    // Window: next / previous, then the open sounds (filled in by
+    // `update_window_menu`; a disabled placeholder while none are open).
+    let window = Menu::builder()
+        .append_item(ids::NEXT_SOUND, &l(ids::NEXT_SOUND, "&Next Sound"), "Switch to the next open sound")
+        .append_item(ids::PREV_SOUND, &l(ids::PREV_SOUND, "&Previous Sound"), "Switch to the previous open sound")
+        .append_separator()
+        .append_item(ids::NO_SOUNDS, NO_SOUNDS_LABEL, "")
+        .build();
+    window.enable_item(ids::NO_SOUNDS, false);
+
     let help = Menu::builder()
         .append_item(ids::KEYS_HELP, &l(ids::KEYS_HELP, "&Keyboard Commands"), "")
+        .append_item(ids::CHECK_UPDATES, &l(ids::CHECK_UPDATES, "Check for &Updates..."), "See whether a newer FastEdit is available")
         .append_item(ids::ABOUT, &l(ids::ABOUT, "&About FastEdit"), "")
         .build();
 
@@ -289,9 +334,12 @@ fn build_menus() -> MenuBar {
         .append(effects, "Effe&cts")
         .append(tools, "&Tools")
         .append(options, "&Options")
+        .append(window, "&Window")
         .append(help, "&Help")
         .build()
 }
+
+const NO_SOUNDS_LABEL: &str = "No sounds open";
 
 impl App {
     /// Show each play key's configured action in the Control menu, so the
@@ -308,23 +356,74 @@ impl App {
     /// they go in the text itself, where screen readers read them.
     pub fn relabel_menus(&self) {
         let Some(bar) = self.frame.get_menu_bar() else { return };
-        let by_menu: Vec<(Id, String)> = crate::keymap::commands()
+        let by_menu = self.menu_keys();
+        MENU_LABELS.with(|m| {
+            for (id, base) in m.borrow().iter() {
+                if let Some(item) = bar.find_item(*id) {
+                    item.set_label(&with_keys(&by_menu, *id, base));
+                }
+            }
+        });
+    }
+
+    /// Each menu command's id and its shortcuts as text.
+    fn menu_keys(&self) -> Vec<(Id, String)> {
+        crate::keymap::commands()
             .into_iter()
             .filter_map(|c| match c.action {
                 crate::keymap::Action::Menu(id) => Some((id, self.keymap.keys_text(&c.id))),
                 _ => None,
             })
-            .collect();
-        MENU_LABELS.with(|m| {
-            for (id, base) in m.borrow().iter() {
-                let keys = by_menu.iter().find(|(i, _)| i == id).map(|(_, k)| k.as_str()).unwrap_or("");
-                let label = if keys.is_empty() { base.clone() } else { format!("{base} ({keys})") };
-                if let Some(item) = bar.find_item(*id) {
-                    item.set_label(&label);
-                }
-            }
-        });
+            .collect()
     }
+
+    /// Rebuild the Window menu's list of sounds if it has changed, and
+    /// check the current one. Called from `refresh`, which every open,
+    /// close, switch, save and edit goes through.
+    fn update_window_menu(&mut self) {
+        let names = self.sound_names();
+        let labels: Vec<String> = names
+            .iter()
+            .take(docs::MENU_MAX)
+            .enumerate()
+            .map(|(i, (name, modified))| docs::menu_label(i, name, *modified))
+            .collect();
+        let current = self.sounds.current();
+        let Some(bar) = self.frame.get_menu_bar() else { return };
+        let Some((_, menu)) = bar.find_item_and_menu(ids::NEXT_SOUND) else { return };
+        if labels != self.window_menu {
+            if self.window_menu.is_empty() {
+                menu.delete(ids::NO_SOUNDS);
+            }
+            for i in 0..self.window_menu.len() {
+                menu.delete(ids::SOUND_BASE + i as Id);
+            }
+            if labels.is_empty() {
+                menu.append(ids::NO_SOUNDS, NO_SOUNDS_LABEL, "", ItemKind::Normal);
+                menu.enable_item(ids::NO_SOUNDS, false);
+            }
+            // Registered like every other item, so a key bound to "switch
+            // to sound N" shows in its label (here and in `relabel_menus`).
+            let by_menu = self.menu_keys();
+            for (i, base) in labels.iter().enumerate() {
+                let id = ids::SOUND_BASE + i as Id;
+                menu_label(id, base);
+                menu.append(id, &with_keys(&by_menu, id, base), "Switch to this sound", ItemKind::Check);
+            }
+        }
+        // Check items: the current sound is checked (screen readers say so).
+        // Always reapplied: choosing the checked item toggles it off.
+        for i in 0..labels.len() {
+            menu.check_item(ids::SOUND_BASE + i as Id, Some(i) == current);
+        }
+        self.window_menu = labels;
+    }
+}
+
+/// `base` with item `id`'s shortcuts added: "&Save (Ctrl+S)".
+fn with_keys(by_menu: &[(Id, String)], id: Id, base: &str) -> String {
+    let keys = by_menu.iter().find(|(i, _)| *i == id).map(|(_, k)| k.as_str()).unwrap_or("");
+    if keys.is_empty() { base.to_string() } else { format!("{base} ({keys})") }
 }
 
 /// 40 ms UI tick: free retired engine objects, notice playback ending,
@@ -393,29 +492,178 @@ impl App {
         true
     }
 
+    /// Give the engine the current sound (after an edit, a switch, or a
+    /// preview that swapped its source). With no sound open it gets an
+    /// empty one, so a closed sound's or a preview's audio is let go.
     pub fn sync_engine(&mut self) {
-        if let (Some(doc), Some(en)) = (&self.doc, self.engine.as_mut()) {
-            en.set_source(Arc::new(doc.audio().clone()));
-        }
+        let Some(en) = self.engine.as_mut() else { return };
+        let audio = match &self.doc {
+            Some(doc) => doc.audio().clone(),
+            None => Audio::silence(44100, 2, 0),
+        };
+        en.set_source(Arc::new(audio));
     }
 
-    pub fn set_doc(&mut self, mut doc: Document) {
+    /// Add `doc` to the open sounds and make it current.
+    pub fn add_doc(&mut self, mut doc: Document) {
         doc.undo_limit = self.settings.undo_limit;
-        if let Some(en) = self.engine.as_mut() {
-            en.stop();
-        }
-        self.doc = Some(doc);
+        self.leave_current();
+        self.with_sounds(|list, cur| {
+            list.add(cur, Parked { doc, prev_sel: None, stored_sel: None });
+        });
         self.sync_engine();
         self.refresh();
     }
 
     pub fn refresh(&mut self) {
         let title = match &self.doc {
-            Some(d) => format!("{}{} - FastEdit", d.title(), if d.modified { " *" } else { "" }),
+            Some(d) => format!("{}{} - FastEdit", self.current_name(), if d.modified { " *" } else { "" }),
             None => "FastEdit".into(),
         };
         self.frame.set_title(&title);
+        self.update_window_menu();
         self.update_status();
+    }
+
+    // ---- open sounds ----
+
+    /// Run a doc-list operation with the current sound handed to it (the
+    /// document and its selection memories), then take back whichever
+    /// sound is current afterwards.
+    fn with_sounds<R>(&mut self, f: impl FnOnce(&mut DocList<Parked>, &mut Option<Parked>) -> R) -> R {
+        let mut cur = self.doc.take().map(|doc| Parked {
+            doc,
+            prev_sel: self.prev_sel.take(),
+            stored_sel: self.stored_sel.take(),
+        });
+        let r = f(&mut self.sounds, &mut cur);
+        match cur {
+            Some(p) => {
+                self.doc = Some(p.doc);
+                self.prev_sel = p.prev_sel;
+                self.stored_sel = p.stored_sel;
+            }
+            None => {
+                self.doc = None;
+                self.prev_sel = None;
+                self.stored_sel = None;
+            }
+        }
+        r
+    }
+
+    /// Stop everything tied to the current sound before another becomes
+    /// current: playback, scanning, an effect preview, the selection that
+    /// playback was following.
+    fn leave_current(&mut self) {
+        self.scan = None;
+        self.play_sel = None;
+        if let Some(en) = self.engine.as_mut() {
+            en.stop();
+            en.set_speed(1.0);
+            en.set_processor(None);
+        }
+    }
+
+    /// Every open sound's name (told apart when two share a file name) and
+    /// modified state, in Window-menu order.
+    fn sound_names(&self) -> Vec<(String, bool)> {
+        let entries = self.sounds.entries(self.doc.as_ref().map(|d| (d.title(), d.modified)));
+        let titles: Vec<String> = entries.iter().map(|e| e.0.clone()).collect();
+        docs::display_names(&titles).into_iter().zip(entries.into_iter().map(|e| e.1)).collect()
+    }
+
+    /// The current sound's name, as the Window menu shows it.
+    pub fn current_name(&self) -> String {
+        self.sounds
+            .current()
+            .and_then(|i| self.sound_names().into_iter().nth(i))
+            .map(|(name, _)| name)
+            .or_else(|| self.doc.as_ref().map(Document::title))
+            .unwrap_or_default()
+    }
+
+    /// "tone.wav, 2 of 3" for the current sound.
+    fn position_text(&self) -> String {
+        match self.sounds.current() {
+            Some(i) => docs::position_text(&self.current_name(), i, self.sounds.len()),
+            None => "No sound open".into(),
+        }
+    }
+
+    /// Whether any open sound has unsaved changes.
+    pub fn any_modified(&self) -> bool {
+        self.sound_names().iter().any(|e| e.1)
+    }
+
+    pub fn sound_count(&self) -> usize {
+        self.sounds.len()
+    }
+
+    /// Make sound `i` (0-based, Window-menu order) current: playback stops
+    /// and the engine gets the new sound. `speak` announces "name, n of m"
+    /// (the switch commands' own feedback). False if there's no such sound.
+    pub fn switch_sound(&mut self, i: usize, speak: bool) -> bool {
+        if i >= self.sounds.len() {
+            return false;
+        }
+        if self.sounds.current() != Some(i) {
+            self.leave_current();
+            self.with_sounds(|list, cur| list.switch_to(cur, i));
+            self.sync_engine();
+        }
+        self.refresh();
+        if speak {
+            let msg = self.position_text();
+            self.say(&msg);
+        }
+        true
+    }
+
+    /// Next sound (Ctrl+Tab, Ctrl+F6) or previous, wrapping around.
+    pub fn step_sound(&mut self, forward: bool) {
+        match self.sounds.step(forward) {
+            Some(i) => {
+                self.switch_sound(i, true);
+            }
+            None => self.say("No sound open"),
+        }
+    }
+
+    /// Window menu item / "switch to sound N" command (1-based `n`).
+    pub fn switch_to_number(&mut self, n: usize) {
+        if !self.switch_sound(n.saturating_sub(1), true) {
+            let msg = if self.sounds.is_empty() { "No sound open".to_string() } else { format!("No sound {n}") };
+            self.say(&msg);
+        }
+    }
+
+    /// Close the current sound without asking; its neighbour becomes
+    /// current. Returns the closed sound's name.
+    fn close_current(&mut self) -> Option<String> {
+        let name = self.doc.as_ref().map(|_| self.current_name())?;
+        self.leave_current();
+        self.with_sounds(|list, cur| list.close_current(cur));
+        self.sync_engine();
+        self.refresh();
+        Some(name)
+    }
+
+    fn is_modified(&self, i: usize) -> bool {
+        self.sound_names().get(i).is_some_and(|e| e.1)
+    }
+
+    /// Edit > Paste as New Sound: a new sound holding the clipboard, at
+    /// the clipboard's rate and channels.
+    pub fn paste_new(&mut self) {
+        let Some(clip) = self.clipboard.clone() else {
+            self.say("Clipboard is empty");
+            return;
+        };
+        let len = time::format_frames(clip.len(), clip.rate(), self.settings.time_format);
+        self.add_doc(Document::new(clip, None));
+        let msg = format!("New sound from the clipboard, {len}. {}", self.position_text());
+        self.say(&msg);
     }
 
     pub fn update_status(&mut self) {
@@ -965,6 +1213,9 @@ impl App {
         if let Some(d) = self.doc.as_mut() {
             d.undo_limit = s.undo_limit;
         }
+        for p in self.sounds.parked_mut() {
+            p.doc.undo_limit = s.undo_limit;
+        }
         // "Space and Enter keys" rebinds Space and Enter in the keymap.
         if s.space_stops != self.keymap.space_stops() {
             self.keymap.set_space_stops(s.space_stops);
@@ -1078,7 +1329,7 @@ impl App {
             }
             5 => format!(
                 "{}{}, {}, {} hertz, {}",
-                d.title(),
+                self.current_name(),
                 if d.modified { ", modified" } else { "" },
                 self.fmt(d.len()),
                 d.rate(),
@@ -1213,17 +1464,18 @@ impl App {
 
 // ------------------------------------------------------------- file actions
 
-/// Ask to save unsaved changes. Returns false if the user cancelled.
+/// Ask to save the current sound's unsaved changes. Returns false if the
+/// user cancelled.
 pub fn confirm_discard() -> bool {
     let Some((frame, modified, title)) =
-        with(|s| (s.frame, s.doc.as_ref().is_some_and(|d| d.modified), s.doc.as_ref().map(Document::title)))
+        with(|s| (s.frame, s.doc.as_ref().is_some_and(|d| d.modified), s.current_name()))
     else {
         return true;
     };
     if !modified {
         return true;
     }
-    let msg = format!("Save changes to {}?", title.unwrap_or_default());
+    let msg = format!("Save changes to {title}?");
     let r = MessageDialog::builder(&frame, &msg, "FastEdit")
         .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::Cancel | MessageDialogStyle::IconQuestion)
         .build()
@@ -1234,7 +1486,8 @@ pub fn confirm_discard() -> bool {
     r == ID_NO
 }
 
-/// File > Close (Ctrl+F4): close the open sound, offering to save changes.
+/// File > Close (Ctrl+F4): close the current sound, offering to save
+/// changes. Its neighbour in the Window menu becomes current.
 pub fn close_sound() {
     if with(|s| s.doc.is_none()) == Some(true) {
         with(|s| s.say("No sound open"));
@@ -1244,62 +1497,130 @@ pub fn close_sound() {
         return;
     }
     with(|s| {
-        s.scan = None;
-        s.play_sel = None;
-        let title = s.doc.take().map(|d| d.title()).unwrap_or_default();
-        if let Some(en) = s.engine.as_mut() {
-            en.stop();
-            en.set_processor(None);
-            // Let go of the closed sound's audio.
-            en.set_source(Arc::new(Audio::silence(44100, 2, 0)));
-        }
-        s.refresh();
-        s.say(&format!("Closed {title}"));
+        let name = s.close_current().unwrap_or_default();
+        let msg = if s.doc.is_some() { format!("Closed {name}. {}", s.position_text()) } else { format!("Closed {name}") };
+        s.say(&msg);
     });
 }
 
-pub fn open_file() {
-    if !confirm_discard() {
+/// File > Close All (Ctrl+Shift+F4): close every sound, asking about each
+/// modified one in turn. Cancelling stops there; the sounds already
+/// handled stay closed.
+pub fn close_all() {
+    let total = with(|s| s.sound_count()).unwrap_or(0);
+    if total == 0 {
+        with(|s| s.say("No sound open"));
         return;
     }
+    let mut closed = 0;
+    while with(|s| s.sound_count()).unwrap_or(0) > 0 {
+        // Always the first: closing it makes the next one first.
+        with(|s| s.switch_sound(0, false));
+        if !confirm_discard() {
+            with(|s| {
+                let msg = format!("Closed {closed} of {total}. {}", s.position_text());
+                s.say(&msg);
+            });
+            return;
+        }
+        with(|s| s.close_current());
+        closed += 1;
+    }
+    with(|s| s.say(if total == 1 { "Closed the sound" } else { "Closed all sounds" }));
+}
+
+/// Before exiting: ask about each modified sound in turn (switching to it
+/// so the question is about what's on screen). False if the user
+/// cancelled; nothing is closed either way.
+pub fn confirm_discard_all() -> bool {
+    let total = with(|s| s.sound_count()).unwrap_or(0);
+    for i in 0..total {
+        if with(|s| s.is_modified(i)) != Some(true) {
+            continue;
+        }
+        with(|s| s.switch_sound(i, false));
+        if !confirm_discard() {
+            return false;
+        }
+    }
+    true
+}
+
+/// File > Open (Ctrl+O): pick one or more files; each opens as a new sound
+/// alongside the open ones.
+pub fn open_file() {
     let Some(frame) = with(|s| s.frame) else { return };
     let dlg = FileDialog::builder(&frame)
         .with_message("Open sound")
         .with_wildcard(io::OPEN_WILDCARD)
-        .with_style(FileDialogStyle::Open | FileDialogStyle::FileMustExist)
+        .with_style(FileDialogStyle::Open | FileDialogStyle::FileMustExist | FileDialogStyle::Multiple)
         .build();
     if dlg.show_modal() != ID_OK {
         return;
     }
-    if let Some(p) = dlg.get_path() {
-        open_path(PathBuf::from(p));
-    }
+    let paths: Vec<PathBuf> = dlg.get_paths().into_iter().map(PathBuf::from).collect();
+    open_paths(paths);
 }
 
-pub fn open_path(path: PathBuf) {
+/// Open `paths` one after another, each as a new sound (the last one
+/// opened is current). A file that fails doesn't stop the others;
+/// cancelling a load stops the rest.
+pub fn open_paths(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
     with(|s| {
         s.stop_for_edit();
         s.say("Loading");
     });
-    let result = {
-        let path = path.clone();
-        crate::progress::run("Opening", move |p| io::load_with(&path, p))
-    };
-    with(|s| match result {
-        Ok(audio) => {
-            let doc = Document::new(audio, Some(path));
-            let msg = format!(
-                "{}, {}, {} hertz, {}",
-                doc.title(),
-                s.fmt_len(&doc),
-                doc.rate(),
-                if doc.channels() == 1 { "mono".into() } else { format!("{} channels", doc.channels()) }
-            );
-            s.set_doc(doc);
-            s.say(&msg);
+    let mut opened: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut cancelled = false;
+    for path in paths {
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let result = {
+            let path = path.clone();
+            crate::progress::run(&format!("Opening {name}"), move |p| io::load_with(&path, p))
+        };
+        match result {
+            Ok(audio) => {
+                let msg = with(|s| {
+                    let doc = Document::new(audio, Some(path));
+                    let info = format!(
+                        "{}, {} hertz, {}",
+                        s.fmt_len(&doc),
+                        doc.rate(),
+                        if doc.channels() == 1 { "mono".into() } else { format!("{} channels", doc.channels()) }
+                    );
+                    s.add_doc(doc);
+                    format!("{}, {info}", s.current_name())
+                });
+                opened.extend(msg);
+            }
+            Err(e) if e.is_cancelled() => {
+                cancelled = true;
+                break;
+            }
+            Err(e) => failed.push(format!("Could not open {}: {e}", path.display())),
         }
-        Err(e) if e.is_cancelled() => s.say("Opening cancelled"),
-        Err(e) => s.say(&format!("Could not open {}: {e}", path.display())),
+    }
+    let count = opened.len();
+    let mut parts: Vec<String> = Vec::new();
+    match count {
+        0 => {}
+        // One file: its name and format, as before.
+        1 => parts.append(&mut opened),
+        n => parts.push(format!("Opened {n} sounds")),
+    }
+    if cancelled {
+        parts.push("Opening cancelled".into());
+    }
+    parts.extend(failed);
+    with(|s| {
+        if count > 1 {
+            parts.push(s.position_text());
+        }
+        s.say(&parts.join(". "));
     });
 }
 

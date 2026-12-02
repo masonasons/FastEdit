@@ -18,7 +18,8 @@ build.cmd run -- path\to\file.wav
 
 `build.cmd` runs cargo inside the VS 2022 `vcvars64` environment, and
 `.cargo/config.toml` pins CMake to the "Visual Studio 17 2022" generator.
-Prism is linked statically, so `fastedit.exe` needs only the VC++ runtime.
+Prism and the C runtime are linked statically, so `fastedit.exe` needs only
+DLLs that ship with Windows: the exe on its own is the whole app.
 
 ## Building (macOS)
 
@@ -64,6 +65,41 @@ Speech goes to Orca automatically (Speech Dispatcher can be picked in
 Settings). Prism has no render-to-audio voices on Linux, so Tools > Text to
 Speech has nothing to offer there yet. Builds and passes the tests on
 Fedora; not yet tried with Orca.
+
+## Packaging and releases
+
+`cargo xtask package` (on Windows: `build.cmd xtask package`) builds the
+release app and writes this platform's release asset into `dist/`, named as
+the [ship-shape](https://github.com/accessware/ship-shape) updater expects:
+
+| Platform | Asset | Contents |
+| --- | --- | --- |
+| Windows | `FastEdit.zip` | `fastedit.exe` |
+| macOS | `FastEdit.dmg` | `FastEdit.app` (from `./build-mac.sh --dist`, which also leaves `FastEdit-macos-<arch>.zip`) |
+| Linux | `FastEdit.tar.gz` | `fastedit` |
+
+When `MINISIGN_KEY` is set (the secret key file's contents, as `minisign -G`
+writes it) and `MINISIGN_PASSWORD` (its password), each asset gets a
+`.minisig` signature beside it, which ship-shape checks before installing an
+update. Without them the assets are left unsigned.
+
+`cargo xtask keygen <dir>` makes a new key pair with a random password:
+`fastedit.key` (store as the `MINISIGN_KEY` repo secret), `fastedit.password`
+(`MINISIGN_PASSWORD`) and `fastedit.pub`, whose second line is the public key
+the app gives ship-shape. Keep the first two out of the repository.
+`cargo xtask verify <file> <fastedit.pub>` checks a signed asset.
+
+CI builds all three on every push to main and replaces the `latest`
+pre-release. Its notes list the commits, newest first, as `- 1a2b3c4
+subject`, which ship-shape's Dev channel compares against the commit the
+running build reports (`FASTEDIT_SHORT_HASH`, set by `app/build.rs`).
+
+In the app, Help > Check for Updates looks for a newer build, and FastEdit
+also checks quietly at startup (Settings > Updates turns that off and picks
+the channel: Development builds, or Stable releases once there are tagged
+ones). An accepted update is downloaded, its signature checked, and FastEdit
+restarts into the new version; sounds with unsaved changes are asked about
+first.
 
 ## Architecture
 

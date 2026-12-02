@@ -1,3 +1,8 @@
+[alias]
+# Packaging and release tasks: `cargo xtask package`, `cargo xtask keygen <dir>`.
+# See xtask/src/main.rs.
+xtask = "run -p xtask --release --"
+
 # Windows: build C/C++ dependencies (Prism via prism-sys, wxWidgets glue) with
 # the Visual Studio 2022 toolset. VS 18 Build Tools on that machine lack ATL,
 # which Prism's JAWS/SAPI/ZoomText backends need. `build.cmd` wraps

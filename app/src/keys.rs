@@ -122,6 +122,19 @@ pub fn command(id: i32) {
         }
         ids::SAVE_SELECTION_AS => state::save_selection(),
         ids::CLOSE => state::close_sound(),
+        ids::CLOSE_ALL => state::close_all(),
+        ids::NEXT_SOUND => {
+            with(|s| s.step_sound(true));
+        }
+        ids::PREV_SOUND => {
+            with(|s| s.step_sound(false));
+        }
+        ids::SOUND_BASE..=ids::SOUND_LAST => {
+            with(|s| s.switch_to_number((id - ids::SOUND_BASE) as usize + 1));
+        }
+        ids::PASTE_NEW => {
+            with(|s| s.paste_new());
+        }
         ids::EXIT => {
             if let Some(f) = with(|s| s.frame) {
                 f.close(false);
@@ -200,6 +213,12 @@ pub fn command(id: i32) {
         }
         ids::KEYS_HELP => dialogs::keys_help(),
         ids::ABOUT => dialogs::about(),
+        ids::CHECK_UPDATES => {
+            if let Some(channel) = with(|s| s.settings.update_channel) {
+                with(|s| s.say("Checking for updates"));
+                crate::updates::check(channel, true);
+            }
+        }
         _ if id >= ids::EFFECT_BASE => {
             let i = (id - ids::EFFECT_BASE) as usize;
             if let Some(e) = fastedit_dsp::registry().get(i) {

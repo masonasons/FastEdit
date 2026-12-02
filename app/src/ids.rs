@@ -8,6 +8,7 @@ pub const SAVE: Id = 1003;
 pub const SAVE_AS: Id = 1004;
 pub const SAVE_SELECTION_AS: Id = 1005;
 pub const CLOSE: Id = 1006;
+pub const CLOSE_ALL: Id = 1007;
 pub const EXIT: Id = 1009;
 
 pub const UNDO: Id = 1101;
@@ -24,6 +25,7 @@ pub const SET_MARKERS: Id = 1111;
 pub const INSERT_SILENCE: Id = 1112;
 pub const MARK_START: Id = 1113;
 pub const MARK_END: Id = 1114;
+pub const PASTE_NEW: Id = 1115;
 
 pub const PLAY1: Id = 1201;
 pub const PLAY2: Id = 1202;
@@ -46,6 +48,7 @@ pub const KEYMAP: Id = 1351;
 
 pub const KEYS_HELP: Id = 1401;
 pub const ABOUT: Id = 1402;
+pub const CHECK_UPDATES: Id = 1403;
 
 /// Tools menu: text to speech; generators occupy GENERATOR_BASE + index
 /// into `fastedit_dsp::generators()`.
@@ -55,6 +58,14 @@ pub const GENERATOR_LAST: Id = 1599;
 
 pub const REPEAT_EFFECT: Id = 1600;
 pub const REOPEN_EFFECT: Id = 1601;
+
+/// Window menu: next / previous sound, the disabled placeholder shown when
+/// nothing is open, and "switch to sound N" at SOUND_BASE + N - 1.
+pub const NEXT_SOUND: Id = 1650;
+pub const PREV_SOUND: Id = 1651;
+pub const NO_SOUNDS: Id = 1652;
+pub const SOUND_BASE: Id = 1700;
+pub const SOUND_LAST: Id = 1799;
 
 /// Effects occupy EFFECT_BASE + index into the registry.
 pub const EFFECT_BASE: Id = 5000;

@@ -13,6 +13,7 @@ use fastedit_engine::DeviceConfig;
 use wxdragon::prelude::*;
 
 use crate::state::with;
+use crate::updates::Channel;
 
 /// What a play key does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +133,9 @@ pub struct Settings {
     pub undo_limit: usize,
     pub save_format: SaveFormat,
     pub default_zoom: usize,
+    /// Look for an update in the background when FastEdit starts.
+    pub check_updates: bool,
+    pub update_channel: Channel,
 }
 
 impl Default for Settings {
@@ -154,6 +158,9 @@ impl Default for Settings {
             undo_limit: 200,
             save_format: SaveFormat::default(),
             default_zoom: DEFAULT_ZOOM,
+            check_updates: true,
+            // Only the rolling development build is published so far.
+            update_channel: Channel::Development,
         }
     }
 }
@@ -217,6 +224,8 @@ impl Settings {
                     }
                 }
                 "default_zoom" => s.default_zoom = v.parse::<usize>().unwrap_or(DEFAULT_ZOOM).min(ZOOM_LEVELS.len() - 1),
+                "check_updates" => s.check_updates = v == "true",
+                "update_channel" => s.update_channel = Channel::from_key(v).unwrap_or_default(),
                 _ => {}
             }
         }
@@ -234,7 +243,8 @@ impl Settings {
              scan_speed = {}\nroll_seconds = {}\nstop_moves_cursor = {}\nspace_stops = {}\n\
              audio_host = {}\naudio_device = {}\nbuffer_ms = {}\n\
              speech = {}\nspeech_backend = {}\nspeak_while_seeking = {}\nspeak_on_stop = {}\nspeak_marker_nudge = {}\nspeak_on_pause = {}\nspeak_speed = {}\ntime_format = {tf}\n\
-             undo_limit = {}\nsave_format = {wf}\ndefault_zoom = {}\n",
+             undo_limit = {}\nsave_format = {wf}\ndefault_zoom = {}\n\
+             check_updates = {}\nupdate_channel = {}\n",
             self.play[0].key(),
             self.play[1].key(),
             self.play[2].key(),
@@ -254,6 +264,8 @@ impl Settings {
             self.speak_speed,
             self.undo_limit,
             self.default_zoom,
+            self.check_updates,
+            self.update_channel.key(),
         );
         std::fs::write(path, text)
     }
@@ -423,6 +435,14 @@ pub fn show() {
     let zoom = p.choice("Starting zoom step", &zoom_labels, cur.default_zoom);
     p.finish();
 
+    // --- Updates
+    let p = Page::new(&book, "Updates");
+    let check_updates = p.checkbox("Check for updates when FastEdit starts", cur.check_updates);
+    let channel_labels = strings(Channel::ALL.iter().map(|c| c.label()));
+    let channel =
+        p.choice("Update channel", &channel_labels, Channel::ALL.iter().position(|c| *c == cur.update_channel).unwrap_or(0));
+    p.finish();
+
     // --- Buttons
     let root = BoxSizer::builder(Orientation::Vertical).build();
     root.add(&book, 1, SizerFlag::Expand | SizerFlag::All, 8);
@@ -466,6 +486,8 @@ pub fn show() {
             undo_limit: undo.value().round().max(1.0) as usize,
             save_format: SaveFormat::ALL[sel(&save_fmt)],
             default_zoom: sel(&zoom),
+            check_updates: check_updates.is_checked(),
+            update_channel: Channel::ALL[sel(&channel)],
         };
         dlg.destroy();
         with(|s| s.apply_settings(new));
