@@ -506,7 +506,10 @@ impl Callback {
                     self.playing = true;
                     self.paused = false;
                     self.speed = 1.0;
-                    let from = if from >= start && from < end { from } else { start };
+                    // `from` may be the very end (the cursor after End):
+                    // rewinding from there must go back from it, not jump to
+                    // the start. Playing forward from it just finishes.
+                    let from = if from >= start && from <= end { from } else { start };
                     self.reset_fifo(from);
                     if let Some(p) = self.proc.as_mut() {
                         p.reset();
@@ -943,6 +946,29 @@ mod tests {
         c.render(&mut out);
         let p = c.shared.pos.load(Ordering::Relaxed);
         assert!(p < 24000 - 3900 && p > 24000 - 4100, "{p}");
+    }
+
+    #[test]
+    fn rewinding_from_the_very_end_goes_back_from_it() {
+        let a = Audio::from_planar(48000, vec![vec![0.1; 48000]]);
+        let (mut c, mut tx) = cb(a, 48000);
+        // The cursor after End is the length itself.
+        let _ = tx.push(Cmd::Play { from: 48000, region: 0..48000, looping: false });
+        let _ = tx.push(Cmd::Speed(-4.0));
+        let mut out = vec![0.0f32; 2 * 1000];
+        c.render(&mut out);
+        let p = c.shared.pos.load(Ordering::Relaxed);
+        assert!(p < 48000 - 3900 && p > 48000 - 4100, "{p}");
+        assert!(out.iter().any(|s| *s != 0.0), "audio is heard");
+    }
+
+    #[test]
+    fn playing_forward_from_the_very_end_just_finishes() {
+        let a = Audio::from_planar(48000, vec![vec![0.1; 48000]]);
+        let (mut c, mut tx) = cb(a, 48000);
+        let _ = tx.push(Cmd::Play { from: 48000, region: 0..48000, looping: false });
+        assert_eq!(run(&mut c, 256, 10), 1);
+        assert_eq!(c.shared.pos.load(Ordering::Relaxed), 48000);
     }
 
     /// Silences everything it's given.
