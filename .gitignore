@@ -2,3 +2,4 @@
 *.fastedit-tmp
 .DS_Store
 /.wxcache
+dist/

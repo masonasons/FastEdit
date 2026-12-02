@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Prism speaks through VoiceOver by sending it Apple Events. Under the
+	     hardened runtime (required for notarization) that needs this
+	     entitlement, plus NSAppleEventsUsageDescription in Info.plist. Without
+	     it speech silently fails in signed builds. Not sandboxed. -->
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
+</dict>
+</plist>

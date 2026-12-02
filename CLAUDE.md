@@ -44,6 +44,13 @@ checked).
 - `./build-mac.sh` builds release and assembles `target/release/FastEdit.app`
   (Info.plist, ad-hoc codesign). `--debug` and `--universal` also available.
   Plain `cargo build` / `cargo test --workspace` work too.
+- `--dist` + `MACOS_SIGN_IDENTITY` + notary credentials (see README) signs
+  with Developer ID / hardened runtime, notarizes and staples the zip and dmg.
+  CI does this from repo secrets on every push to main.
+- **Keep `com.apple.security.automation.apple-events`** in
+  `app/macos/FastEdit.entitlements` and `NSAppleEventsUsageDescription` in the
+  Info.plist: Prism speaks to VoiceOver via Apple Events, which the hardened
+  runtime blocks without them (speech would silently fail in signed builds).
 - Don't put Windows-only settings in `.cargo/config.toml` `[env]` (it can't be
   scoped per target): the VS CMake generator lives in `build.cmd` for that
   reason.

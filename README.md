@@ -28,12 +28,18 @@ Requires Rust, CMake and the Xcode command line tools.
 ./build-mac.sh              # release -> target/release/FastEdit.app
 ./build-mac.sh --debug      # debug   -> target/debug/FastEdit.app
 ./build-mac.sh --universal  # arm64 + x86_64 -> target/universal/FastEdit.app
+./build-mac.sh --dist       # also dist/FastEdit-macos-<arch>.zip and .dmg
 open target/release/FastEdit.app
 ```
 
-The bundle is ad-hoc signed and links only system frameworks, so it can be
-copied to /Applications. It is not notarized: on another Mac, right-click >
-Open the first time. `cargo test --workspace` works as usual.
+The bundle links only system frameworks. Local builds are ad-hoc signed. Set
+`MACOS_SIGN_IDENTITY` to a "Developer ID Application" identity to sign with
+the hardened runtime; with `--dist` and either `MACOS_NOTARY_PROFILE` or
+`ASC_KEY_ID` + `ASC_ISSUER_ID` (App Store Connect API key) it also notarizes
+and staples. CI does this for the "latest" release using the repo secrets
+`MACOS_CERT_P12_B64`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`,
+`ASC_KEY_P8_B64`, `ASC_KEY_ID` and `ASC_ISSUER_ID`. `cargo test --workspace`
+works as usual.
 
 ## Building (Linux)
 

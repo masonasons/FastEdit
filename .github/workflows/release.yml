@@ -94,12 +94,42 @@ jobs:
           cache-on-failure: true
       - name: Test
         run: cargo test --workspace --release
-      - name: Build app bundle
-        run: ./build-mac.sh
-      - name: Package
+      # Developer ID signing and notarization run only when the secrets exist
+      # (not on forks); otherwise build-mac.sh makes an ad-hoc build.
+      - name: Import Developer ID certificate
+        env:
+          CERT_B64: ${{ secrets.MACOS_CERT_P12_B64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        if: env.CERT_B64 != ''
         run: |
-          mkdir dist
-          ditto -c -k --keepParent target/release/FastEdit.app dist/FastEdit-macos-arm64.zip
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 24)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          echo "$CERT_B64" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KEYCHAIN"
+          echo "MACOS_SIGN_IDENTITY=$SIGN_IDENTITY" >> "$GITHUB_ENV"
+      - name: Notarization key
+        env:
+          KEY_B64: ${{ secrets.ASC_KEY_P8_B64 }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        if: env.KEY_B64 != ''
+        run: |
+          echo "$KEY_B64" | base64 -d > "$RUNNER_TEMP/AuthKey.p8"
+          {
+            echo "ASC_KEY_PATH=$RUNNER_TEMP/AuthKey.p8"
+            echo "ASC_KEY_ID=$KEY_ID"
+            echo "ASC_ISSUER_ID=$ISSUER_ID"
+          } >> "$GITHUB_ENV"
+      - name: Build, sign, notarize and package
+        run: ./build-mac.sh --dist
       - uses: actions/upload-artifact@v4
         with:
           name: macos
@@ -166,7 +196,7 @@ jobs:
             echo "Automatic build of ${GITHUB_SHA::7} on main."
             echo
             echo "- Windows: FastEdit-windows-x64.exe (the whole app; no installer needed)"
-            echo "- macOS (Apple silicon): FastEdit-macos-arm64.zip (ad-hoc signed; right-click > Open the first time)"
+            echo "- macOS (Apple silicon): FastEdit-macos-arm64.dmg or .zip (signed and notarized)"
             echo "- Linux: FastEdit-linux-x64.tar.gz (needs GTK 3, PipeWire and Speech Dispatcher)"
           } > notes.md
           gh release create latest dist/* \
