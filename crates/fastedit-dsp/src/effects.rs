@@ -52,6 +52,7 @@ pub fn registry() -> &'static [&'static dyn Effect] {
         &TrimSilence,
         &crate::timepitch::Pitch,
         &crate::timepitch::Time,
+        &crate::doppler::Doppler,
     ]
 }
 

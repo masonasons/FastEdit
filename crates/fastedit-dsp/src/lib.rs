@@ -6,6 +6,7 @@
 //! lock or block in `process`/`set_params`.
 
 mod biquad;
+mod doppler;
 mod effects;
 /// Ports of FastPlay's effects (C:\stuff\fastplay\src).
 mod fastplay;

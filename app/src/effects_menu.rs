@@ -18,7 +18,8 @@ use Entry::{Item, Sub};
 const LAYOUT: &[Entry] = &[
     Item("chorus", "C&horus..."),
     Item("compressor", "&Compressor..."),
-    Item("distortion", "&Distortion..."),
+    Item("distortion", "Dist&ortion..."),
+    Item("doppler", "&Doppler..."),
     Item("echo", "&Echo..."),
     Sub(
         "&Filter",
@@ -38,7 +39,7 @@ const LAYOUT: &[Entry] = &[
     Item("pitch", "&Pitch..."),
     Item("reverb", "Re&verb..."),
     Item("reverse", "&Reverse"),
-    Item("room_reverb", "R&oom Reverb..."),
+    Item("room_reverb", "Room Rever&b..."),
     Sub(
         "&Stereo",
         &[
