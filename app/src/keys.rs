@@ -206,6 +206,7 @@ pub fn command(id: i32) {
         ids::REPEAT_EFFECT => effect_dialog::repeat_last(),
         ids::REOPEN_EFFECT => effect_dialog::reopen_last(),
         ids::TEXT_TO_SPEECH => crate::tts::run(),
+        ids::DTMF => crate::dtmf::run(),
         ids::GENERATOR_BASE..=ids::GENERATOR_LAST => {
             if let Some(g) = fastedit_dsp::generators().get((id - ids::GENERATOR_BASE) as usize) {
                 effect_dialog::run_generator(*g);
@@ -242,6 +243,13 @@ pub fn command(id: i32) {
             if let Some(channel) = with(|s| s.settings.update_channel) {
                 with(|s| s.say("Checking for updates"));
                 crate::updates::check(channel, true);
+            }
+        }
+        ids::PLUGIN_SCAN => crate::plugins::scan_now(false),
+        ids::PLUGIN_RESCAN => crate::plugins::scan_now(true),
+        ids::PLUGIN_BASE..=ids::PLUGIN_LAST => {
+            if let Some(desc) = crate::plugins::list().get((id - ids::PLUGIN_BASE) as usize) {
+                crate::plugin_dialog::run(desc.clone());
             }
         }
         _ if id >= ids::EFFECT_BASE => {

@@ -8,5 +8,11 @@
 	     it speech silently fails in signed builds. Not sandboxed. -->
 	<key>com.apple.security.automation.apple-events</key>
 	<true/>
+	<!-- Hosting CLAP and VST3 plugins means loading other developers'
+	     libraries, which the hardened runtime refuses (library validation)
+	     unless this is set. Without it every plugin fails to load in signed
+	     builds. -->
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
 </dict>
 </plist>

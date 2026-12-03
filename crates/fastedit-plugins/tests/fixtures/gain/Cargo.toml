@@ -1,0 +1,17 @@
+[package]
+name = "fastedit-test-plugin"
+description = "A tiny gain effect as both a CLAP and a VST3 plugin, for fastedit-plugins' tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+clack-plugin = "=0.2.0"
+clack-extensions = { version = "=0.2.0", features = ["clack-plugin", "params", "state", "latency", "audio-ports", "preset-discovery"] }
+vst3 = "=0.3.0"

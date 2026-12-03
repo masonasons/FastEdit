@@ -225,7 +225,7 @@ fn pass_by(input: &[Vec<f32>], pb: &PassBy, rate: f64, progress: &Progress) -> R
     let n = input[0].len();
     let tc = pb.closest * n as f64 / rate;
     let d0 = geometry(pb, tc, 0.0).1;
-    let mut out: Vec<Vec<f32>> = vec![Vec::with_capacity(n); input.len()];
+    let mut out: Vec<Vec<f32>> = (0..input.len()).map(|_| Vec::with_capacity(n)).collect();
     let mut tau = 0.0f64;
     let stereo = input.len() >= 2 && pb.stereo > 0.0;
     for i in 0..n {
@@ -283,7 +283,7 @@ fn speed_ramp(input: &[Vec<f32>], a: f64, b: f64, curve: usize, progress: &Progr
     let (a, b) = (a.max(0.05), b.max(0.05));
     // At most 20 times longer (5% speed throughout).
     let cap = n.saturating_mul(20).max(1);
-    let mut out: Vec<Vec<f32>> = vec![Vec::with_capacity(n); input.len()];
+    let mut out: Vec<Vec<f32>> = (0..input.len()).map(|_| Vec::with_capacity(n)).collect();
     let mut pos = 0.0f64;
     let mut k = 0usize;
     while pos < n as f64 && k < cap {

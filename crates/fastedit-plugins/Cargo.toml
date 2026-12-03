@@ -1,0 +1,20 @@
+[package]
+name = "fastedit-plugins"
+description = "CLAP, VST3 and (macOS) Audio Unit plugin hosting for FastEdit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastedit-dsp.workspace = true
+clack-host = "=0.2.0"
+clack-extensions = { version = "=0.2.0", features = ["clack-host", "params", "state", "latency", "tail", "gui", "audio-ports", "render", "preset-discovery"] }
+vst3 = "=0.3.0"
+libloading = "0.8"
+dirs = "7"
+rtrb = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+fastedit-core.workspace = true

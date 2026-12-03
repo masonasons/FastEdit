@@ -569,7 +569,7 @@ pub fn resample_to(audio: &fastedit_core::Audio, rate: u32, progress: &Progress)
         a.set_rate_raw(rate.max(1));
         return Ok(a);
     }
-    let mut input: Vec<Vec<f32>> = vec![Vec::with_capacity(audio.len()); audio.channels()];
+    let mut input: Vec<Vec<f32>> = (0..audio.channels()).map(|_| Vec::with_capacity(audio.len())).collect();
     audio.for_each_chunk(0..audio.len(), |_, c| {
         for (d, s) in input.iter_mut().zip(c) {
             d.extend_from_slice(s);

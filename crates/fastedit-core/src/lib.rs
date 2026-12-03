@@ -8,6 +8,7 @@ mod encode;
 pub mod io;
 pub mod loops;
 pub mod progress;
+pub mod storage;
 pub mod time;
 
 pub use audio::{Audio, AudioBuilder};

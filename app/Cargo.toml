@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "fastedit"
 description = "FastEdit: a fast, blind-first audio editor"
 version.workspace = true
@@ -14,6 +14,7 @@ fastedit-core.workspace = true
 fastedit-dsp.workspace = true
 fastedit-engine.workspace = true
 fastedit-speech.workspace = true
+fastedit-plugins.workspace = true
 wxdragon = { version = "0.9.25", default-features = false }
 # Auto-updater (accessware): checks GitHub releases, verifies minisign
 # signatures, installs and relaunches.

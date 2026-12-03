@@ -359,27 +359,21 @@ impl Document {
         let with = if with.channels() == n { with.clone() } else { with.with_channels(n) };
         let mask = self.channel_mask();
         let end = if with.len() == range.len() { range.end } else { self.len() };
-        let old = planar(&self.audio, range.start..end);
-        let rest = planar(&self.audio, range.end..end);
-        let new = planar(&with, 0..with.len());
-        let mut chans: Vec<Vec<f32>> = old
-            .into_iter()
-            .zip(new.into_iter().zip(rest))
-            .enumerate()
-            .map(|(c, (old, (mut new, rest)))| {
+        // Selected channels: the new audio, then what followed the range.
+        // The others: as they were. Built a chunk at a time.
+        let layout: Vec<Vec<Part>> = (0..n)
+            .map(|c| {
                 if mask.contains(c) {
-                    new.extend_from_slice(&rest);
-                    new
+                    vec![(&with, c, 0..with.len()), (&self.audio, c, range.end..end)]
                 } else {
-                    old
+                    vec![(&self.audio, c, range.start..end)]
                 }
             })
             .collect();
-        let out_len = chans.iter().map(Vec::len).max().unwrap_or(0);
-        for c in chans.iter_mut() {
-            c.resize(out_len, 0.0);
-        }
-        self.audio.splice(range.start..end, &Audio::from_planar(self.rate(), chans));
+        let out_len = (with.len() + end - range.end).max(end - range.start);
+        let new = compose(self.rate(), out_len, &layout);
+        drop(layout);
+        self.audio.splice(range.start..end, &new);
     }
 
     /// `processed` (this sound's channel count) with its unselected
@@ -392,22 +386,16 @@ impl Document {
         let mask = self.channel_mask();
         let len = processed.len();
         let start = start.min(self.len());
-        let old = planar(&self.audio, start..(start + len).min(self.len()));
-        let new = planar(processed, 0..len);
-        let chans = new
-            .into_iter()
-            .zip(old)
-            .enumerate()
-            .map(|(c, (new, mut old))| {
+        let layout: Vec<Vec<Part>> = (0..self.channels())
+            .map(|c| {
                 if mask.contains(c) {
-                    new
+                    vec![(processed, c, 0..len)]
                 } else {
-                    old.resize(len, 0.0);
-                    old
+                    vec![(&self.audio, c, start..(start + len).min(self.len()))]
                 }
             })
             .collect();
-        Audio::from_planar(processed.rate(), chans)
+        compose(processed.rate(), len, &layout)
     }
 
     /// The selection's audio, in the selected channels only (one channel
@@ -416,18 +404,17 @@ impl Document {
         if self.sel.is_empty() {
             return None;
         }
-        let clip = self.audio.slice(self.sel.range());
         if self.all_channels() {
-            return Some(clip);
+            return Some(self.audio.slice(self.sel.range()));
         }
-        let mut chans = planar(&clip, 0..clip.len());
-        let mask = self.channel_mask();
-        let mut c = 0;
-        chans.retain(|_| {
-            c += 1;
-            mask.contains(c - 1)
-        });
-        Some(Audio::from_planar(clip.rate(), chans))
+        let range = self.sel.range();
+        let layout: Vec<Vec<Part>> = self
+            .channel_mask()
+            .indices(self.channels())
+            .into_iter()
+            .map(|c| vec![(&self.audio, c, range.clone())])
+            .collect();
+        Some(compose(self.rate(), range.len(), &layout))
     }
 
     pub fn cut(&mut self) -> Option<Audio> {
@@ -530,36 +517,29 @@ impl Document {
         }
         let at = opts.at.min(self.len());
         let end = at + clip.len();
-        let inside = end.min(self.len());
-        let mut mixed: Vec<Vec<f32>> = vec![Vec::with_capacity(clip.len()); self.channels()];
-        self.audio.for_each_chunk(at..inside, |_, c| {
-            for (dst, src) in mixed.iter_mut().zip(c) {
-                dst.extend_from_slice(src);
-            }
-        });
         // The original's volume under the mix, in the selected channels:
         // a fixed level, times the ducking where the clipboard is loud.
         let duck = opts.duck.map(|d| duck_gains(&clip, opts.gain, d, self.rate()));
-        if opts.original_gain != 1.0 || duck.is_some() {
-            let mask = self.channel_mask();
-            for (_, m) in mixed.iter_mut().enumerate().filter(|(c, _)| mask.contains(*c)) {
-                for (i, s) in m.iter_mut().enumerate() {
-                    *s *= opts.original_gain * duck.as_ref().map_or(1.0, |g| g[i]);
+        let scaled = opts.original_gain != 1.0 || duck.is_some();
+        let mask = self.channel_mask();
+        let mut add = Vec::new();
+        let mixed = Audio::build(self.rate(), self.channels(), clip.len(), |off, out| {
+            for (c, o) in out.iter_mut().enumerate() {
+                // Past the end of the sound the mix lands on silence.
+                self.audio.read_channel(c, at + off, o);
+                if scaled && mask.contains(c) {
+                    for (i, s) in o.iter_mut().enumerate() {
+                        *s *= opts.original_gain * duck.as_ref().map_or(1.0, |g| g[off + i]);
+                    }
                 }
-            }
-        }
-        // Past the end of the sound the mix lands on silence.
-        for m in mixed.iter_mut() {
-            m.resize(clip.len(), 0.0);
-        }
-        clip.for_each_chunk(0..clip.len(), |off, c| {
-            for (dst, src) in mixed.iter_mut().zip(c) {
-                for (d, s) in dst[off..off + src.len()].iter_mut().zip(src.iter()) {
+                add.resize(o.len(), 0.0);
+                clip.read_channel(c, off, &mut add);
+                for (d, s) in o.iter_mut().zip(&add) {
                     *d += s * opts.gain;
                 }
             }
         });
-        (at..end, Audio::from_planar(self.rate(), mixed))
+        (at..end, mixed)
     }
 
     /// Mix `clip` into the sound (undoable as `label`); the mixed range
@@ -595,24 +575,50 @@ impl Document {
             return clip.with_channels(n);
         }
         let idx = self.channel_mask().indices(n);
-        let src = planar(&clip.with_channels(idx.len()), 0..clip.len());
-        let mut chans = vec![vec![0.0; clip.len()]; n];
-        for (s, &c) in src.into_iter().zip(&idx) {
-            chans[c] = s;
-        }
-        Audio::from_planar(self.rate(), chans)
+        let src = clip.with_channels(idx.len());
+        // Selected channels get the clip's channels in order; the rest
+        // stay silent (no parts).
+        let layout: Vec<Vec<Part>> = (0..n)
+            .map(|c| match idx.iter().position(|&i| i == c) {
+                Some(k) => vec![(&src, k, 0..src.len())],
+                None => Vec::new(),
+            })
+            .collect();
+        compose(self.rate(), clip.len(), &layout)
     }
 }
 
-/// `range` of `audio` as one buffer per channel.
-fn planar(audio: &Audio, range: Range<usize>) -> Vec<Vec<f32>> {
-    let mut chans: Vec<Vec<f32>> = vec![Vec::with_capacity(range.len()); audio.channels()];
-    audio.for_each_chunk(range, |_, c| {
-        for (d, s) in chans.iter_mut().zip(c) {
-            d.extend_from_slice(s);
+/// One channel of some audio over a range of frames.
+type Part<'a> = (&'a Audio, usize, Range<usize>);
+
+/// Fill `out` with the frames from `at` on of the channel made by putting
+/// `parts` end to end (silence after the last).
+fn read_parts(parts: &[Part], mut at: usize, out: &mut [f32]) {
+    let mut o = 0;
+    for (audio, ch, range) in parts {
+        if o == out.len() {
+            break;
         }
-    });
-    chans
+        if at >= range.len() {
+            at -= range.len();
+            continue;
+        }
+        let k = (range.len() - at).min(out.len() - o);
+        audio.read_channel(*ch, range.start + at, &mut out[o..o + k]);
+        o += k;
+        at = 0;
+    }
+    out[o..].fill(0.0);
+}
+
+/// `len` frames whose channel `c` is `layout[c]`'s parts end to end,
+/// padded with silence. Built a chunk at a time (no full-length copies).
+fn compose(rate: u32, len: usize, layout: &[Vec<Part>]) -> Audio {
+    Audio::build(rate, layout.len(), len, |off, out| {
+        for (parts, o) in layout.iter().zip(out.iter_mut()) {
+            read_parts(parts, off, o);
+        }
+    })
 }
 
 /// How to mix the clipboard in (Edit > Mix).
@@ -682,30 +688,39 @@ impl Document {
     /// in that audio the overlap is.
     pub fn crossfade_result(&self, clip: &Audio, opts: CrossfadeOptions) -> (Range<usize>, Audio, Range<usize>) {
         let range = self.target_range();
-        let sel = planar(&self.audio, range.clone());
+        let sel = self.audio.slice(range.clone());
         let clip = self.conform(clip);
-        let clip = planar(&clip, 0..clip.len());
-        let (first, second) = if opts.clip_after { (sel, clip) } else { (clip, sel) };
-        let (la, lb) = (first[0].len(), second[0].len());
+        let (first, second) = if opts.clip_after { (&sel, &clip) } else { (&clip, &sel) };
+        let (la, lb) = (first.len(), second.len());
         let overlap = opts.frames.min(la).min(lb);
         let start = la - overlap;
-        let out: Vec<Vec<f32>> = first
-            .iter()
-            .zip(&second)
-            .map(|(a, b)| {
-                let mut o = Vec::with_capacity(la + lb - overlap);
-                o.extend_from_slice(&a[..start]);
-                for i in 0..overlap {
-                    let t = if overlap > 1 { i as f32 / (overlap - 1) as f32 } else { 1.0 };
-                    let g_in = opts.curve.gain_in(t);
-                    let g_out = opts.curve.gain_in(1.0 - t);
-                    o.push(a[start + i] * g_out + b[i] * g_in);
+        // `first` fills 0..la, `second` start..start + lb; where they
+        // overlap, one fades out as the other fades in.
+        let gains = |pos: usize| {
+            let i = pos - start;
+            let t = if overlap > 1 { i as f32 / (overlap - 1) as f32 } else { 1.0 };
+            (opts.curve.gain_in(1.0 - t), opts.curve.gain_in(t))
+        };
+        let mut b = Vec::new();
+        let out = Audio::build(self.rate(), self.channels(), la + lb - overlap, |off, out| {
+            for (c, o) in out.iter_mut().enumerate() {
+                let k = o.len();
+                first.read_channel(c, off, o);
+                for pos in off.max(start)..(off + k).min(la) {
+                    o[pos - off] *= gains(pos).0;
                 }
-                o.extend_from_slice(&b[overlap..]);
-                o
-            })
-            .collect();
-        (range, Audio::from_planar(self.rate(), out), start..start + overlap)
+                let from = off.max(start);
+                if from < off + k {
+                    b.resize(off + k - from, 0.0);
+                    second.read_channel(c, from - start, &mut b);
+                    for (j, &x) in b.iter().enumerate() {
+                        let pos = from + j;
+                        o[pos - off] = if pos < la { o[pos - off] + x * gains(pos).1 } else { x };
+                    }
+                }
+            }
+        });
+        (range, out, start..start + overlap)
     }
 
     /// Effect > Resample: take `audio`, this sound converted to another
@@ -798,16 +813,18 @@ fn fit_length(clip: &Audio, n: usize) -> Audio {
     if clip.len() >= n {
         return clip.slice(0..n);
     }
-    let mut chans: Vec<Vec<f32>> = vec![Vec::with_capacity(n); clip.channels()];
-    while chans[0].len() < n {
-        let take = (n - chans[0].len()).min(clip.len());
-        clip.for_each_chunk(0..take, |_, c| {
-            for (dst, src) in chans.iter_mut().zip(c) {
-                dst.extend_from_slice(src);
+    let len = clip.len();
+    Audio::build(clip.rate(), clip.channels(), n, |off, out| {
+        for (c, o) in out.iter_mut().enumerate() {
+            let mut i = 0;
+            while i < o.len() {
+                let p = (off + i) % len;
+                let k = (len - p).min(o.len() - i);
+                clip.read_channel(c, p, &mut o[i..i + k]);
+                i += k;
             }
-        });
-    }
-    Audio::from_planar(clip.rate(), chans)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1181,6 +1198,81 @@ mod tests {
         assert!(!d.set_playback_rate(500), "no change");
         d.undo();
         assert_eq!(d.rate(), 1000);
+    }
+
+    /// The edits that build their result a chunk at a time give exactly
+    /// what the whole-buffer formulas do, across many chunk and block
+    /// boundaries.
+    #[test]
+    fn chunked_edits_match_whole_buffer_maths() {
+        let n = crate::audio::BLOCK_FRAMES + 150_001;
+        let wave = |k: f32, len: usize| -> Vec<f32> { (0..len).map(|i| ((i as f32) * k).sin() * 0.5).collect() };
+        let (l, r) = (wave(0.011, n), wave(0.017, n));
+        let doc = || Document::new(Audio::from_planar(44100, vec![l.clone(), r.clone()]), None);
+        let (cl, cr) = (wave(0.023, 200_003), wave(0.029, 200_003));
+        let clip = Audio::from_planar(44100, vec![cl.clone(), cr.clone()]);
+        let all = |a: &Audio, c: usize| {
+            let mut v = vec![0.0; a.len()];
+            a.read_channel(c, 0, &mut v);
+            v
+        };
+
+        // Crossfade, clipboard after, overlap across chunks.
+        let mut d = doc();
+        d.set_selection(10_000, 300_000);
+        let opts = CrossfadeOptions { frames: 140_000, clip_after: true, curve: FadeCurve::EqualPower };
+        let (_, out, ov) = d.crossfade_result(&clip, opts);
+        let (sel, ovl) = (&l[10_000..300_000], 140_000);
+        let mut want: Vec<f32> = sel[..sel.len() - ovl].to_vec();
+        for i in 0..ovl {
+            let t = i as f32 / (ovl - 1) as f32;
+            want.push(sel[sel.len() - ovl + i] * opts.curve.gain_in(1.0 - t) + cl[i] * opts.curve.gain_in(t));
+        }
+        want.extend_from_slice(&cl[ovl..]);
+        assert_eq!(ov, sel.len() - ovl..sel.len());
+        assert!(all(&out, 0) == want, "crossfade");
+
+        // Mix with original volume and ducking, running past the end.
+        let mut d = doc();
+        let duck = Duck { threshold: 0.3, depth: 0.2 };
+        let o = MixOptions { at: n - 70_000, gain: -0.8, original_gain: 0.7, duck: Some(duck), fit_len: None };
+        let (range, mixed) = d.mix_result(&clip, o);
+        assert_eq!(range, n - 70_000..n - 70_000 + 200_003);
+        let g = duck_gains(&clip, o.gain, duck, 44100);
+        let want: Vec<f32> = (0..200_003)
+            .map(|i| {
+                let orig = if n - 70_000 + i < n { r[n - 70_000 + i] * (o.original_gain * g[i]) } else { 0.0 };
+                orig + cr[i] * o.gain
+            })
+            .collect();
+        assert!(all(&mixed, 1) == want, "mix");
+
+        // Looped to fit.
+        let looped = fit_length(&clip.slice(0..70_001), 300_000);
+        let want: Vec<f32> = (0..300_000).map(|i| cl[i % 70_001]).collect();
+        assert!(all(&looped, 0) == want, "fit");
+
+        // Delete in the right channel only: it closes up and is padded at
+        // the end; the left is untouched.
+        d = doc();
+        d.set_channel_mask(ChannelMask::only(1));
+        d.set_selection(5_000, 205_000);
+        d.delete();
+        assert_eq!(d.len(), n);
+        assert!(all(d.audio(), 0) == l, "untouched channel");
+        let mut want = r[..5_000].to_vec();
+        want.extend_from_slice(&r[205_000..]);
+        want.resize(n, 0.0);
+        assert!(all(d.audio(), 1) == want, "delete in one channel");
+        // Copy of that channel, and pasting it back into the left.
+        d.set_selection(100, 180_100);
+        let c = d.copy().unwrap();
+        assert_eq!(c.channels(), 1);
+        assert!(all(&c, 0) == want[100..180_100], "copy one channel");
+        d.set_channel_mask(ChannelMask::only(0));
+        let conformed = d.conform(&c);
+        assert_eq!(conformed.channels(), 2);
+        assert!(all(&conformed, 0) == want[100..180_100] && all(&conformed, 1).iter().all(|&x| x == 0.0));
     }
 
     #[test]

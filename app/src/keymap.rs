@@ -443,7 +443,7 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
 }
 
 /// Every command: the fixed ones, then each effect ("effect:<id>"), each
-/// generator ("tool:<id>") and text to speech ("tts").
+/// generator ("tool:<id>"), text to speech ("tts") and DTMF tones ("dtmf").
 pub fn commands() -> Vec<Command> {
     let mut v: Vec<Command> = fixed()
         .into_iter()
@@ -466,6 +466,29 @@ pub fn commands() -> Vec<Command> {
         });
     }
     v.push(Command { id: "tts".into(), name: "Text to speech".into(), category: "Tools", action: Action::Menu(ids::TEXT_TO_SPEECH) });
+    v.push(Command { id: "dtmf".into(), name: "DTMF tones".into(), category: "Tools", action: Action::Menu(ids::DTMF) });
+    v.push(Command {
+        id: "plugin_scan".into(),
+        name: "Scan for plugins".into(),
+        category: "Plugins",
+        action: Action::Menu(ids::PLUGIN_SCAN),
+    });
+    v.push(Command {
+        id: "plugin_rescan".into(),
+        name: "Rescan all plugins".into(),
+        category: "Plugins",
+        action: Action::Menu(ids::PLUGIN_RESCAN),
+    });
+    // Each plugin found, keyed by format and the plugin's own id so a
+    // shortcut follows it across rescans and updates.
+    for (i, p) in crate::plugins::list().iter().enumerate() {
+        v.push(Command {
+            id: crate::plugins::command_id(p),
+            name: p.label(),
+            category: "Plugins",
+            action: Action::Menu(ids::PLUGIN_BASE + i as i32),
+        });
+    }
     v
 }
 
@@ -783,12 +806,24 @@ impl Keymap {
     pub fn to_text(&self) -> String {
         let mut out = String::from("# FastEdit keyboard shortcuts: command = Key | Key\n");
         out.push_str(&format!("preset = {}\n", self.preset));
-        for c in commands() {
+        let all = commands();
+        for c in &all {
             out.push_str(&format!(
                 "{} = {}\n",
                 c.id,
                 self.keys(&c.id).iter().map(Combo::display).collect::<Vec<_>>().join(" | ")
             ));
+        }
+        // Keys for plugins that aren't installed right now (a folder that
+        // isn't there, a plugin being updated) are kept for when they are.
+        let mut absent: Vec<(&String, &Vec<Combo>)> = self
+            .binds
+            .iter()
+            .filter(|(id, keys)| id.starts_with("plugin:") && !keys.is_empty() && !all.iter().any(|c| &c.id == *id))
+            .collect();
+        absent.sort_by(|a, b| a.0.cmp(b.0));
+        for (id, keys) in absent {
+            out.push_str(&format!("{id} = {}\n", keys.iter().map(Combo::display).collect::<Vec<_>>().join(" | ")));
         }
         out
     }
@@ -891,6 +926,16 @@ mod tests {
                     assert!(seen.insert(c), "{name}: {k} is bound twice");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dtmf_is_a_tools_command_unbound_by_default() {
+        let cmd = commands().into_iter().find(|c| c.id == "dtmf").expect("dtmf command");
+        assert_eq!(cmd.category, "Tools");
+        assert!(matches!(cmd.action, Action::Menu(ids::DTMF)));
+        for preset in ["goldwave", "soundforge"] {
+            assert!(Keymap::preset(preset).keys("dtmf").is_empty(), "{preset}");
         }
     }
 

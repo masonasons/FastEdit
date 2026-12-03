@@ -15,13 +15,22 @@
 //!
 //! Rewind scanning bypasses the FIFO/processor and reads backwards directly.
 //!
+//! Audio kept in the disk cache (`fastedit_core::storage`) is memory-mapped,
+//! so a read of a page the OS has dropped from RAM would wait for the disk,
+//! on the audio thread. To keep that off the audio thread, a prefetch
+//! thread reads a few seconds ahead of (and a little behind) the playback
+//! position every 20 ms, scaled by the scan speed, and `play` / `seek`
+//! bring the first quarter second in on the UI thread before starting.
+//! Audio in RAM is skipped.
+//!
 //! Backends come from cpal: WASAPI shared mode on Windows, CoreAudio on
 //! macOS, native PipeWire on Linux (falling back to ALSA if PipeWire is not
 //! running).
 
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
@@ -76,6 +85,38 @@ const FIFO_CAP: usize = 1 << 15;
 const MAX_CH: usize = 32;
 /// Fastest scan speed the reverse reader sizes its buffer for.
 const MAX_SCAN_SPEED: usize = 16;
+/// Disk-cached audio is read this far ahead of playback (times the speed
+/// when scanning faster), and half a second behind (as far behind as ahead
+/// when playing backwards).
+const PREFETCH_AHEAD_SECS: f64 = 2.0;
+const PREFETCH_EVERY: Duration = Duration::from_millis(20);
+/// `play` and `seek` bring this much in before playback starts.
+const PREFETCH_START_SECS: f64 = 0.25;
+
+/// What the prefetch thread reads ahead in: the source, if any of it is in
+/// the disk cache, and the speed the UI last asked for.
+struct Prefetch {
+    audio: Mutex<Option<Arc<Audio>>>,
+    speed: AtomicU64,
+}
+
+/// The prefetch thread: see the module docs. Ends when the engine goes.
+fn prefetch_loop(prefetch: Weak<Prefetch>, shared: Arc<Shared>) {
+    loop {
+        let Some(p) = prefetch.upgrade() else { return };
+        let audio = p.audio.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let speed = f64::from_bits(p.speed.load(Ordering::Relaxed));
+        drop(p);
+        if let Some(a) = audio {
+            let pos = shared.pos.load(Ordering::Relaxed) as usize;
+            let rate = a.rate() as f64;
+            let ahead = (rate * PREFETCH_AHEAD_SECS * speed.abs().max(1.0)) as usize;
+            let behind = if speed < 0.0 { ahead } else { (rate * 0.5) as usize };
+            a.prefetch(pos.saturating_sub(behind)..pos.saturating_add(ahead));
+        }
+        std::thread::park_timeout(PREFETCH_EVERY);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -178,6 +219,8 @@ pub struct Engine {
     config: DeviceConfig,
     /// Kept so the stream can be rebuilt after a device change.
     source: Option<Arc<Audio>>,
+    prefetch: Arc<Prefetch>,
+    prefetcher: Option<std::thread::Thread>,
 }
 
 impl Engine {
@@ -186,6 +229,15 @@ impl Engine {
         let shared = Arc::new(Shared::new());
         let (tx, rx) = rtrb::RingBuffer::new(256);
         let (gtx, grx) = rtrb::RingBuffer::new(256);
+        let prefetch = Arc::new(Prefetch { audio: Mutex::new(None), speed: AtomicU64::new(1f64.to_bits()) });
+        let prefetcher = {
+            let (weak, shared) = (Arc::downgrade(&prefetch), shared.clone());
+            std::thread::Builder::new()
+                .name("fastedit-prefetch".into())
+                .spawn(move || prefetch_loop(weak, shared))
+                .ok()
+                .map(|h| h.thread().clone())
+        };
         let mut e = Engine {
             stream: None,
             tx,
@@ -198,9 +250,22 @@ impl Engine {
             used_fallback: false,
             config,
             source: None,
+            prefetch,
+            prefetcher,
         };
         e.open(rx, gtx)?;
         Ok(e)
+    }
+
+    /// Bring the start of what's about to play into RAM if it's in the disk
+    /// cache, and wake the prefetch thread to read on from there.
+    fn prefetch_from(&self, frame: usize) {
+        if let Some(a) = self.prefetch.audio.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            a.prefetch(frame..frame + (a.rate() as f64 * PREFETCH_START_SECS) as usize);
+        }
+        if let Some(t) = &self.prefetcher {
+            t.unpark();
+        }
     }
 
     pub fn config(&self) -> &DeviceConfig {
@@ -304,11 +369,18 @@ impl Engine {
     /// Hand the engine the current document audio. Call after every edit.
     pub fn set_source(&mut self, audio: Arc<Audio>) {
         self.source = Some(audio.clone());
+        // Only disk-cached audio needs reading ahead.
+        let disk = audio.on_disk().then(|| audio.clone());
+        *self.prefetch.audio.lock().unwrap_or_else(|e| e.into_inner()) = disk;
+        self.prefetch_from(self.position());
         self.send(Cmd::Source(audio));
     }
 
     /// Play `region`, starting at `from` (clamped into the region).
     pub fn play(&mut self, from: usize, region: Range<usize>, looping: bool) {
+        // (Playing starts at normal speed.)
+        self.prefetch.speed.store(1f64.to_bits(), Ordering::Relaxed);
+        self.prefetch_from(from);
         self.shared.finished.store(false, Ordering::Relaxed);
         self.shared.pos.store(from as u64, Ordering::Relaxed);
         self.shared.state.store(State::Playing as u8, Ordering::Relaxed);
@@ -335,12 +407,14 @@ impl Engine {
     }
 
     pub fn seek(&mut self, frame: usize) {
+        self.prefetch_from(frame);
         self.shared.pos.store(frame as u64, Ordering::Relaxed);
         self.send(Cmd::Seek(frame));
     }
 
     /// Playback speed multiplier; negative plays backwards (rewind scan).
     pub fn set_speed(&mut self, speed: f64) {
+        self.prefetch.speed.store(speed.to_bits(), Ordering::Relaxed);
         self.send(Cmd::Speed(speed));
     }
 
@@ -562,7 +636,10 @@ impl Callback {
                 }
                 Cmd::Processor(p) => {
                     let old = std::mem::replace(&mut self.proc, p);
-                    if let Some(old) = old {
+                    if let Some(mut old) = old {
+                        // Plugins must leave their processing state here,
+                        // on the audio thread, before going back to the UI.
+                        old.stop();
                         self.retire(Garbage::Proc(old));
                     }
                     if let (Some(p), Some(params)) = (self.proc.as_mut(), self.params.as_ref()) {
@@ -1005,6 +1082,33 @@ mod tests {
         // Every channel selected: the whole preview is processed.
         let (l, r) = last_frame(vec![Cmd::Processor(Some(Box::new(Zero)))]);
         assert_eq!((l, r), (0.0, 0.0));
+    }
+
+    /// Replacing (or removing) a preview processor stops it on the audio
+    /// thread before it's retired to the UI thread.
+    #[test]
+    fn replaced_processor_is_stopped_before_retiring() {
+        use std::sync::atomic::AtomicUsize;
+        struct Counted(Arc<AtomicUsize>);
+        impl Processor for Counted {
+            fn set_params(&mut self, _: &[f32]) {}
+            fn reset(&mut self) {}
+            fn process(&mut self, _: u64, _: &mut [&mut [f32]]) {}
+            fn stop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let stops = Arc::new(AtomicUsize::new(0));
+        let a = Audio::from_planar(48000, vec![vec![0.1; 48000]]);
+        let (mut c, mut tx) = cb(a, 48000);
+        let _ = tx.push(Cmd::Processor(Some(Box::new(Counted(stops.clone())))));
+        let _ = tx.push(Cmd::Play { from: 0, region: 0..48000, looping: false });
+        let mut out = vec![0.0f32; 2 * 256];
+        c.render(&mut out);
+        assert_eq!(stops.load(Ordering::Relaxed), 0);
+        let _ = tx.push(Cmd::Processor(None));
+        c.render(&mut out);
+        assert_eq!(stops.load(Ordering::Relaxed), 1);
     }
 
     #[test]

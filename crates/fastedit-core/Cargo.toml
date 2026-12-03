@@ -15,3 +15,6 @@ symphonia = { version = "0.5", features = ["all"] }
 flacenc = { version = "0.5.1", default-features = false }
 mp3lame-encoder = "0.3"
 vorbis_rs = { version = "0.5.6", default-features = false }
+# The optional disk cache for sample blocks (storage.rs): read-only mappings
+# of the cache files, so the OS can page them out.
+memmap2 = "0.9"

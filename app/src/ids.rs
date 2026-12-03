@@ -68,11 +68,19 @@ pub const CHECK_UPDATES: Id = 1403;
 /// Tools menu: text to speech; generators occupy GENERATOR_BASE + index
 /// into `fastedit_dsp::generators()`.
 pub const TEXT_TO_SPEECH: Id = 1500;
+pub const DTMF: Id = 1501;
 pub const GENERATOR_BASE: Id = 1510;
 pub const GENERATOR_LAST: Id = 1599;
 
 pub const REPEAT_EFFECT: Id = 1600;
 pub const REOPEN_EFFECT: Id = 1601;
+/// Effects > Plugins: scan for plugins; the plugins themselves are at
+/// PLUGIN_BASE + index into `plugins::list()`.
+pub const PLUGIN_SCAN: Id = 1602;
+pub const NO_PLUGINS: Id = 1603;
+pub const PLUGIN_RESCAN: Id = 1604;
+pub const PLUGIN_BASE: Id = 20000;
+pub const PLUGIN_LAST: Id = 29999;
 
 /// Window menu: next / previous sound, the disabled placeholder shown when
 /// nothing is open, and "switch to sound N" at SOUND_BASE + N - 1.

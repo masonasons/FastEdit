@@ -18,8 +18,8 @@ mod timepitch;
 
 pub use effects::registry;
 pub use fastedit_core::{Cancelled, Progress};
-pub use generators::{generate, generate_with, generators};
-pub use render::{Rendered, apply, apply_with, prepare_ctx};
+pub use generators::{DTMF_PAUSE_SECS, DtmfError, dtmf, dtmf_frames, dtmf_pair, generate, generate_with, generators};
+pub use render::{Rendered, apply, apply_processor, apply_with, prepare_ctx};
 pub use timepitch::resample_to;
 
 /// What kind of control a parameter gets in its dialog.
@@ -197,6 +197,13 @@ pub trait Processor: Send {
     fn latency(&self) -> usize {
         0
     }
+    /// Processing is over for good: called on the thread that has been
+    /// calling [`process`](Self::process), just before the processor is
+    /// retired (the engine, when a preview processor is replaced) or at the
+    /// end of an offline render. Hosted plugins use it to leave their
+    /// processing state on the audio thread, as CLAP and VST3 require.
+    /// Realtime-safe. Built-in effects have nothing to do.
+    fn stop(&mut self) {}
 }
 
 /// How an effect relates to the selection's length.
@@ -377,7 +384,7 @@ pub(crate) mod test_util {
 
     /// Planar copy of every sample.
     pub(crate) fn samples(a: &fastedit_core::Audio) -> Vec<Vec<f32>> {
-        let mut v = vec![Vec::with_capacity(a.len()); a.channels()];
+        let mut v: Vec<Vec<f32>> = (0..a.channels()).map(|_| Vec::with_capacity(a.len())).collect();
         a.for_each_chunk(0..a.len(), |_, c| {
             for (d, s) in v.iter_mut().zip(c) {
                 d.extend_from_slice(s);

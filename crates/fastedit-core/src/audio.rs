@@ -9,27 +9,88 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::storage::{self, DiskBlock};
+
 /// Frames per block when building new audio. Large enough to keep the piece
-/// list short, small enough that partial edits don't copy much.
+/// list short, small enough that partial edits don't copy much, and that a
+/// small piece kept from a long sound doesn't keep much else alive.
 pub const BLOCK_FRAMES: usize = 1 << 18;
 
+/// Frames handled at a time when audio is built from other audio.
+const CHUNK: usize = 1 << 16;
+
 /// Immutable planar sample storage. Every channel has the same length.
+/// The samples live in RAM, or in the disk cache (see [`crate::storage`]),
+/// depending on the setting when the block was made.
 #[derive(Debug)]
 pub struct Block {
-    chans: Vec<Box<[f32]>>,
+    len: usize,
+    channels: usize,
+    data: Data,
+}
+
+#[derive(Debug)]
+enum Data {
+    Heap(Vec<Box<[f32]>>),
+    Disk(DiskBlock),
 }
 
 impl Block {
+    /// A block holding `chans` (equal lengths): written to the disk cache
+    /// if that's on, otherwise kept as they are.
     pub fn new(chans: Vec<Vec<f32>>) -> Self {
         let len = chans.first().map_or(0, Vec::len);
         assert!(chans.iter().all(|c| c.len() == len), "ragged block");
-        Self { chans: chans.into_iter().map(Vec::into_boxed_slice).collect() }
+        let refs: Vec<&[f32]> = chans.iter().map(Vec::as_slice).collect();
+        if let Some(d) = DiskBlock::write(&refs) {
+            return Self { len, channels: chans.len(), data: Data::Disk(d) };
+        }
+        Self::heap(chans.into_iter().map(Vec::into_boxed_slice).collect())
     }
+
+    /// A block copied from `chans` (equal lengths): into the disk cache if
+    /// that's on, otherwise onto the heap.
+    pub fn from_slices(chans: &[&[f32]]) -> Self {
+        let len = chans.first().map_or(0, |c| c.len());
+        assert!(chans.iter().all(|c| c.len() == len), "ragged block");
+        if let Some(d) = DiskBlock::write(chans) {
+            return Self { len, channels: chans.len(), data: Data::Disk(d) };
+        }
+        Self::heap(chans.iter().map(|c| Box::from(*c)).collect())
+    }
+
+    /// A block in RAM, whatever the setting.
+    fn heap(chans: Vec<Box<[f32]>>) -> Self {
+        let len = chans.first().map_or(0, |c| c.len());
+        storage::count_heap(len * chans.len() * size_of::<f32>(), true);
+        Self { len, channels: chans.len(), data: Data::Heap(chans) }
+    }
+
     pub fn len(&self) -> usize {
-        self.chans.first().map_or(0, |c| c.len())
+        self.len
     }
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
+    }
+    /// Whether the samples are in the disk cache.
+    pub fn on_disk(&self) -> bool {
+        matches!(self.data, Data::Disk(_))
+    }
+
+    #[inline]
+    fn chan(&self, ch: usize) -> &[f32] {
+        match &self.data {
+            Data::Heap(c) => &c[ch],
+            Data::Disk(d) => d.chan(ch, self.len),
+        }
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        if let Data::Heap(_) = self.data {
+            storage::count_heap(self.len * self.channels * size_of::<f32>(), false);
+        }
     }
 }
 
@@ -57,11 +118,12 @@ impl Audio {
         Self { rate, channels, pieces: Vec::new(), starts: Vec::new(), len: 0 }
     }
 
-    /// Build from planar channel data, splitting into blocks.
+    /// Build from planar channel data (equal lengths), splitting into blocks.
     pub fn from_planar(rate: u32, chans: Vec<Vec<f32>>) -> Self {
         let channels = chans.len();
         let mut a = Self::empty(rate, channels);
         let len = chans.first().map_or(0, Vec::len);
+        assert!(chans.iter().all(|c| c.len() == len), "ragged channels");
         if len == 0 {
             return a;
         }
@@ -69,28 +131,52 @@ impl Audio {
             a.push_block(Arc::new(Block::new(chans)));
             return a;
         }
-        let mut start = 0;
-        while start < len {
-            let end = (start + BLOCK_FRAMES).min(len);
-            let block = chans.iter().map(|c| c[start..end].to_vec()).collect();
-            a.push_block(Arc::new(Block::new(block)));
-            start = end;
+        if storage::disk_cache_on() {
+            // Straight from the channels to the cache files: no copy in RAM.
+            for start in (0..len).step_by(BLOCK_FRAMES) {
+                let end = (start + BLOCK_FRAMES).min(len);
+                let refs: Vec<&[f32]> = chans.iter().map(|c| &c[start..end]).collect();
+                a.push_block(Arc::new(Block::from_slices(&refs)));
+            }
+            return a;
+        }
+        // In RAM: split one channel at a time and free it before the next,
+        // so the copy costs one channel's worth of memory, not the whole.
+        let mut split: Vec<std::vec::IntoIter<Box<[f32]>>> = Vec::with_capacity(channels);
+        for c in chans {
+            let parts: Vec<Box<[f32]>> = c.chunks(BLOCK_FRAMES).map(Box::from).collect();
+            drop(c);
+            split.push(parts.into_iter());
+        }
+        loop {
+            let block: Vec<Box<[f32]>> = split.iter_mut().filter_map(Iterator::next).collect();
+            if block.len() < channels {
+                break;
+            }
+            a.push_block(Arc::new(Block::heap(block)));
         }
         a
     }
 
-    /// Silence of the given length.
+    /// Silence of the given length. Every piece shares one block of zeros
+    /// (in RAM, at most [`BLOCK_FRAMES`] long), so long silence costs
+    /// next to nothing.
     pub fn silence(rate: u32, channels: usize, frames: usize) -> Self {
-        let mut b = AudioBuilder::new(rate, channels);
-        let zeros = vec![0.0f32; BLOCK_FRAMES.min(frames.max(1))];
+        let mut a = Self::empty(rate, channels);
+        if frames == 0 {
+            return a;
+        }
+        let n = frames.min(BLOCK_FRAMES);
+        let zeros = Arc::new(Block::heap((0..channels).map(|_| vec![0.0f32; n].into_boxed_slice()).collect()));
         let mut left = frames;
         while left > 0 {
-            let n = left.min(zeros.len());
-            let refs: Vec<&[f32]> = (0..channels).map(|_| &zeros[..n]).collect();
-            b.push(&refs);
-            left -= n;
+            let k = left.min(n);
+            a.starts.push(a.len);
+            a.pieces.push(Piece { block: zeros.clone(), off: 0, len: k });
+            a.len += k;
+            left -= k;
         }
-        b.finish()
+        a
     }
 
     fn push_block(&mut self, block: Arc<Block>) {
@@ -98,10 +184,86 @@ impl Audio {
         if len == 0 {
             return;
         }
-        assert_eq!(block.chans.len(), self.channels, "channel count mismatch");
+        assert_eq!(block.channels, self.channels, "channel count mismatch");
         self.starts.push(self.len);
         self.pieces.push(Piece { block, off: 0, len });
         self.len += len;
+    }
+
+    /// Whether any of this audio's samples are in the disk cache.
+    pub fn on_disk(&self) -> bool {
+        self.pieces.iter().any(|p| p.block.on_disk())
+    }
+
+    /// Bring the disk-cached samples in `range` into RAM now, on this thread
+    /// (a read per memory page), so that reading them soon after (on the
+    /// audio thread) doesn't wait for the disk. Does nothing for samples
+    /// in RAM.
+    pub fn prefetch(&self, range: Range<usize>) {
+        let range = range.start.min(self.len)..range.end.min(self.len);
+        if range.is_empty() {
+            return;
+        }
+        let mut i = self.piece_at(range.start);
+        let mut pos = range.start;
+        while pos < range.end {
+            let p = &self.pieces[i];
+            let in_piece = pos - self.starts[i];
+            let n = (p.len - in_piece).min(range.end - pos);
+            if let Data::Disk(d) = &p.block.data {
+                let s = p.off + in_piece;
+                for ch in 0..self.channels {
+                    d.touch(ch, p.block.len, s..s + n);
+                }
+            }
+            pos += n;
+            i += 1;
+        }
+    }
+
+    /// Copy channel `ch` from frame `start` into `out`; frames past the end
+    /// are zero-filled. Returns the number of real frames copied.
+    pub fn read_channel(&self, ch: usize, start: usize, out: &mut [f32]) -> usize {
+        let end = (start + out.len()).min(self.len);
+        let real = end.saturating_sub(start);
+        if real > 0 {
+            let mut i = self.piece_at(start);
+            let mut pos = start;
+            while pos < end {
+                let p = &self.pieces[i];
+                let in_piece = pos - self.starts[i];
+                let n = (p.len - in_piece).min(end - pos);
+                let s = p.off + in_piece;
+                let o = pos - start;
+                out[o..o + n].copy_from_slice(&p.block.chan(ch)[s..s + n]);
+                pos += n;
+                i += 1;
+            }
+        }
+        out[real..].fill(0.0);
+        real
+    }
+
+    /// Build `len` frames of `channels`-channel audio, a chunk at a time:
+    /// `fill(offset, out)` writes frames `offset..offset + out[0].len()`
+    /// into `out` (one zeroed buffer per channel). Only a chunk is ever held
+    /// outside the result, which goes into blocks as it's made.
+    pub fn build(rate: u32, channels: usize, len: usize, mut fill: impl FnMut(usize, &mut [Vec<f32>])) -> Audio {
+        let mut b = AudioBuilder::new(rate, channels);
+        let mut bufs: Vec<Vec<f32>> = (0..channels).map(|_| Vec::with_capacity(CHUNK.min(len))).collect();
+        let mut at = 0;
+        while at < len {
+            let n = CHUNK.min(len - at);
+            for v in bufs.iter_mut() {
+                v.clear();
+                v.resize(n, 0.0);
+            }
+            fill(at, &mut bufs);
+            let refs: Vec<&[f32]> = bufs.iter().map(Vec::as_slice).collect();
+            b.push(&refs);
+            at += n;
+        }
+        b.finish()
     }
 
     pub fn rate(&self) -> u32 {
@@ -157,7 +319,7 @@ impl Audio {
             let n = (p.len - in_piece).min(range.end - pos);
             let s = p.off + in_piece;
             refs.clear();
-            refs.extend(p.block.chans.iter().map(|c| &c[s..s + n]));
+            refs.extend((0..self.channels).map(|c| &p.block.chan(c)[s..s + n]));
             f(pos - range.start, &refs);
             pos += n;
             i += 1;
@@ -181,7 +343,7 @@ impl Audio {
                 let s = p.off + in_piece;
                 let o = pos - start;
                 for (ch, dst) in out.iter_mut().enumerate() {
-                    let src = &p.block.chans[ch.min(self.channels - 1)];
+                    let src = p.block.chan(ch.min(self.channels - 1));
                     dst[o..o + n].copy_from_slice(&src[s..s + n]);
                 }
                 pos += n;
@@ -201,7 +363,7 @@ impl Audio {
         }
         let i = self.piece_at(frame);
         let p = &self.pieces[i];
-        p.block.chans[ch][p.off + frame - self.starts[i]]
+        p.block.chan(ch)[p.off + frame - self.starts[i]]
     }
 
     /// A copy (sharing storage) of `range`.
@@ -320,28 +482,24 @@ impl Audio {
         // Lanczos-windowed sinc, cutoff at the lower Nyquist.
         let cutoff = ratio.min(1.0);
         let half = 16.0 / cutoff;
-        let chans = src
-            .iter()
-            .map(|s| {
-                (0..out_len)
-                    .map(|i| {
-                        let t = i as f64 / ratio;
-                        let lo = (t - half).floor().max(0.0) as usize;
-                        let hi = ((t + half).ceil() as usize).min(s.len().saturating_sub(1));
-                        let mut acc = 0.0f64;
-                        let mut wsum = 0.0f64;
-                        for (j, &x) in s.iter().enumerate().take(hi + 1).skip(lo) {
-                            let d = (j as f64 - t) * cutoff;
-                            let w = sinc(d) * sinc(d / 16.0);
-                            acc += x as f64 * w;
-                            wsum += w;
-                        }
-                        if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 }
-                    })
-                    .collect()
-            })
-            .collect();
-        Audio::from_planar(rate, chans)
+        Audio::build(rate, self.channels, out_len, |off, out| {
+            for (s, o) in src.iter().zip(out.iter_mut()) {
+                for (k, y) in o.iter_mut().enumerate() {
+                    let t = (off + k) as f64 / ratio;
+                    let lo = (t - half).floor().max(0.0) as usize;
+                    let hi = ((t + half).ceil() as usize).min(s.len().saturating_sub(1));
+                    let mut acc = 0.0f64;
+                    let mut wsum = 0.0f64;
+                    for (j, &x) in s.iter().enumerate().take(hi + 1).skip(lo) {
+                        let d = (j as f64 - t) * cutoff;
+                        let w = sinc(d) * sinc(d / 16.0);
+                        acc += x as f64 * w;
+                        wsum += w;
+                    }
+                    *y = if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 };
+                }
+            }
+        })
     }
 
     /// Change the nominal rate without touching samples (changes pitch/speed).
@@ -411,6 +569,14 @@ impl AudioBuilder {
         if self.pending[0].is_empty() {
             return;
         }
+        if storage::disk_cache_on() {
+            // Written out (or copied, if it's small): keep the buffers.
+            let refs: Vec<&[f32]> = self.pending.iter().map(Vec::as_slice).collect();
+            let block = Block::from_slices(&refs);
+            self.audio.push_block(Arc::new(block));
+            self.pending.iter_mut().for_each(Vec::clear);
+            return;
+        }
         let chans = std::mem::replace(
             &mut self.pending,
             (0..self.audio.channels).map(|_| Vec::with_capacity(BLOCK_FRAMES)).collect(),
@@ -419,7 +585,10 @@ impl AudioBuilder {
     }
 
     pub fn finish(mut self) -> Audio {
-        self.flush();
+        if !self.pending[0].is_empty() {
+            let chans = std::mem::take(&mut self.pending);
+            self.audio.push_block(Arc::new(Block::new(chans)));
+        }
         self.audio
     }
 }

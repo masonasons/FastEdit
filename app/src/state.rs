@@ -124,6 +124,7 @@ pub fn build_ui(frame: Frame) {
     frame.set_sizer(sizer, true);
 
     let settings = Settings::load();
+    let storage_error = crate::settings::apply_storage(&settings).err();
     let engine = Engine::new(settings.device.clone());
     let engine_error = engine.as_ref().err().cloned();
     let fallback = engine.as_ref().is_ok_and(|e| e.used_fallback);
@@ -189,6 +190,11 @@ pub fn build_ui(frame: Frame) {
             // loop ends, they held the process open for about 1.6 seconds.
             let app = APP.with(|a| a.borrow_mut().take());
             drop(app);
+            // Every sound is gone: the disk cache's session folder goes now
+            // (or with the last block still held elsewhere).
+            fastedit_core::storage::shutdown();
+            // Plugin modules shut down properly (some crash at exit if not).
+            fastedit_plugins::shutdown();
             e.skip(true);
         } else if let WindowEventData::General(ev) = &e {
             ev.veto();
@@ -204,6 +210,9 @@ pub fn build_ui(frame: Frame) {
             msg = format!("{msg} No audio output: {err}");
         } else if fallback {
             msg = format!("{msg} Your chosen audio device was not found; using the default device.");
+        }
+        if let Some(err) = storage_error {
+            msg = format!("{msg} {err}");
         }
         s.speech.speak(&msg, Priority::Queue);
     });
@@ -324,12 +333,13 @@ fn build_menus() -> MenuBar {
 
     let effects = crate::effects_menu::build();
 
-    // Tools: generators (Sound Forge style), then text to speech.
+    // Tools: generators (Sound Forge style), DTMF tones, then text to speech.
     let tools = Menu::builder().build();
     for (i, g) in fastedit_dsp::generators().iter().enumerate() {
         let id = ids::GENERATOR_BASE + i as i32;
         tools.append(id, &l(id, g.name()), "", ItemKind::Normal);
     }
+    tools.append(ids::DTMF, &l(ids::DTMF, "&DTMF Tones..."), "Telephone keypad tones for typed digits", ItemKind::Normal);
     tools.append(
         ids::TEXT_TO_SPEECH,
         &l(ids::TEXT_TO_SPEECH, "Text to &Speech..."),
@@ -1524,6 +1534,13 @@ impl App {
         }
         for p in self.sounds.parked_mut() {
             p.doc.undo_limit = s.undo_limit;
+        }
+        // Sounds opened or edited from now on go where this says; what's
+        // already loaded stays where it is.
+        if (s.storage, &s.cache_dir) != (old.storage, &old.cache_dir)
+            && let Err(e) = crate::settings::apply_storage(&s)
+        {
+            notes.push(e);
         }
         // "Space and Enter keys" rebinds Space and Enter in the keymap.
         if s.space_stops != self.keymap.space_stops() {

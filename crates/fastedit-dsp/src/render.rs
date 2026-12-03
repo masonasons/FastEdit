@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use fastedit_core::{Audio, AudioBuilder, Cancelled, Progress};
 
-use crate::{Ctx, Effect, ParamKind, Render};
+use crate::{Ctx, Effect, ParamKind, Processor, Render};
 
 const BLOCK: usize = 4096;
 /// Tail samples quieter than this are trimmed (≈ -96 dBFS).
@@ -78,7 +78,7 @@ pub fn apply_with(
     if effect.render() == Render::Offline {
         progress.set_stage("Applying");
         progress.check()?;
-        let mut chans: Vec<Vec<f32>> = vec![Vec::with_capacity(range.len()); nch];
+        let mut chans: Vec<Vec<f32>> = (0..nch).map(|_| Vec::with_capacity(range.len())).collect();
         audio.for_each_chunk(range.clone(), |_, c| {
             for (d, s) in chans.iter_mut().zip(c) {
                 d.extend_from_slice(s);
@@ -105,6 +105,69 @@ pub fn apply_with(
 
     let mut proc = effect.create(&ctx, params);
     proc.reset();
+    // A tail gives up once it has been silent for a second plus every delay
+    // the effect is set to (in ms), so a long echo's repeats are still
+    // waited for.
+    let delays: f32 = effect
+        .params()
+        .iter()
+        .zip(params)
+        .filter(|(p, _)| p.unit == "ms" && matches!(p.kind, ParamKind::Number { .. }))
+        .map(|(p, &v)| p.clamp(v).max(0.0) * 0.001)
+        .sum();
+    let quiet_limit = ((1.0 + delays.min(tail_secs)) * audio.rate() as f32) as usize;
+    stream(proc.as_mut(), audio, range, tail_max, quiet_limit, scan_share, progress)
+}
+
+/// Run a processor that already exists (a hosted plugin's) over `range` of
+/// `audio`, the way [`apply_with`] runs a streamed effect: in blocks, with
+/// the processor's [`latency`](crate::Processor::latency) compensated (its
+/// first output frames dropped and silence fed after the range to flush the
+/// rest out), so the result lines up with the original.
+///
+/// `tail_frames` is the longest tail to render after the range (0 for
+/// none): it's mixed into the audio that follows, extending the file only
+/// past its end, and trimmed to where it falls below about -96 dBFS. It stops
+/// early once it has been silent for half of `tail_frames` (at least 2 s).
+///
+/// The processor gets every channel of `audio`; it's [`reset`] first and
+/// [`stop`]ped at the end (also when cancelled), on this thread. Progress:
+/// stage "Applying", one unit per frame of the range and latency, then
+/// "Rendering tail", one per frame of `tail_frames`.
+///
+/// [`reset`]: crate::Processor::reset
+/// [`stop`]: crate::Processor::stop
+pub fn apply_processor(
+    proc: &mut dyn Processor,
+    audio: &Audio,
+    range: Range<usize>,
+    tail_frames: usize,
+    progress: &Progress,
+) -> Result<Rendered, Cancelled> {
+    progress.set_done(0);
+    progress.set_total(range.len() as u64 + tail_frames as u64);
+    progress.set_stage("Applying");
+    proc.reset();
+    let quiet_limit = (tail_frames / 2).max(2 * audio.rate() as usize).min(tail_frames);
+    let r = stream(proc, audio, range, tail_frames, quiet_limit, 0, progress);
+    proc.stop();
+    r
+}
+
+/// The streamed part of rendering: the range plus latency flush in blocks,
+/// then (if `tail_max` > 0) the tail with silent input, trimmed to where it
+/// decays and mixed over the audio that follows. Progress counts from
+/// `main_base`, one unit per frame.
+fn stream(
+    proc: &mut dyn Processor,
+    audio: &Audio,
+    range: Range<usize>,
+    tail_max: usize,
+    quiet_limit: usize,
+    main_base: u64,
+    progress: &Progress,
+) -> Result<Rendered, Cancelled> {
+    let nch = audio.channels();
     let mut scratch: Vec<Vec<f32>> = vec![vec![0.0; BLOCK]; nch];
     let mut out = AudioBuilder::new(audio.rate(), nch);
 
@@ -113,7 +176,6 @@ pub fn apply_with(
     let latency = proc.latency();
     let mut skip = latency;
     let total = range.len() + latency;
-    let main_base = scan_share;
     let tail_base = main_base + total as u64;
     progress.set_total(tail_base + tail_max as u64);
     progress.set_done(main_base);
@@ -147,19 +209,10 @@ pub fn apply_with(
         return Ok(rendered);
     }
 
-    // Render the tail with silent input, then trim it to where it decays.
+    // Render the tail with silent input, then trim it to where it decays,
+    // giving up once it has been silent for `quiet_limit` frames.
     progress.set_stage("Rendering tail");
-    // Give up once it has been silent for a second plus every delay the
-    // effect is set to (in ms), so a long echo's repeats are still waited for.
-    let delays: f32 = effect
-        .params()
-        .iter()
-        .zip(params)
-        .filter(|(p, _)| p.unit == "ms" && matches!(p.kind, ParamKind::Number { .. }))
-        .map(|(p, &v)| p.clamp(v).max(0.0) * 0.001)
-        .sum();
-    let quiet_limit = ((1.0 + delays.min(tail_secs)) * audio.rate() as f32) as usize;
-    let mut tail: Vec<Vec<f32>> = vec![Vec::with_capacity(tail_max.min(1 << 20)); nch];
+    let mut tail: Vec<Vec<f32>> = (0..nch).map(|_| Vec::with_capacity(tail_max.min(1 << 20))).collect();
     let mut done = 0;
     let mut last_loud = 0;
     while done < tail_max {
@@ -508,6 +561,98 @@ mod tests {
         assert_complete(&p, "trim");
         assert_eq!(v[0], x[first..=last]);
         assert_eq!(v[1].len(), v[0].len());
+    }
+
+    /// Delays its input by `delay` frames, reporting that as latency if
+    /// `report`; otherwise it acts as a one-repeat echo (dry plus the
+    /// delayed copy). Counts `stop` calls.
+    struct DelayProc {
+        delay: usize,
+        report: bool,
+        lines: Vec<Vec<f32>>,
+        at: usize,
+        stops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::Processor for DelayProc {
+        fn set_params(&mut self, _: &[f32]) {}
+        fn reset(&mut self) {
+            for l in self.lines.iter_mut() {
+                l.fill(0.0);
+            }
+            self.at = 0;
+        }
+        fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+            let n = bufs[0].len();
+            for i in 0..n {
+                let slot = (self.at + i) % self.delay;
+                for (b, line) in bufs.iter_mut().zip(self.lines.iter_mut()) {
+                    let old = line[slot];
+                    line[slot] = b[i];
+                    b[i] = if self.report { old } else { b[i] + old };
+                }
+            }
+            self.at = (self.at + n) % self.delay;
+        }
+        fn latency(&self) -> usize {
+            if self.report { self.delay } else { 0 }
+        }
+        fn stop(&mut self) {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn delay_proc(delay: usize, report: bool) -> (DelayProc, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let stops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p = DelayProc { delay, report, lines: vec![vec![0.0; delay]; 2], at: 7, stops: stops.clone() };
+        (p, stops)
+    }
+
+    /// A processor reporting latency: the result lines up with the original
+    /// (a click stays put), keeps its length, and `stop` is called once.
+    #[test]
+    fn apply_processor_compensates_latency_and_stops() {
+        let (n, click) = (30_000, 12_345);
+        let mut l = vec![0.0f32; n];
+        l[click] = 0.5;
+        let a = Audio::from_planar(44100, vec![l.clone(), l]);
+        let (mut p, stops) = delay_proc(BLOCK + 300, true);
+        let r = apply_processor(&mut p, &a, 1000..n, 0, &Progress::none()).unwrap();
+        assert_eq!(r.replace, 1000..n);
+        assert_eq!(r.audio.len(), n - 1000);
+        assert_eq!(r.audio.sample(0, click - 1000), 0.5);
+        assert_eq!(r.audio.sample(1, click - 1000), 0.5);
+        assert_eq!(stops.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// A tail (an echo past the end of the range) is mixed into the audio
+    /// that follows, and trimmed once it has died away.
+    #[test]
+    fn apply_processor_mixes_its_tail_into_what_follows() {
+        let n = 44100 * 4;
+        let mut x = vec![0.1f32; n];
+        x[9_000] = 0.5;
+        let a = Audio::from_planar(44100, vec![x.clone(), x]);
+        let (mut p, _) = delay_proc(5_000, false);
+        let p_ref = Progress::new();
+        let r = apply_processor(&mut p, &a, 0..10_000, 44100, &p_ref).unwrap();
+        assert_complete(&p_ref, "tail");
+        // The echo of the click lands at 14_000, over the following 0.1.
+        assert_eq!(r.replace.start, 0);
+        assert!(r.replace.end >= 14_001, "{:?}", r.replace);
+        assert!((r.audio.sample(0, 14_000) - 0.6).abs() < 1e-6, "{}", r.audio.sample(0, 14_000));
+        assert!((r.audio.sample(0, 12_000) - 0.2).abs() < 1e-6);
+        // Past the echo the original carries on untouched.
+        assert!(r.replace.end < 15_001, "tail not trimmed: {:?}", r.replace);
+    }
+
+    #[test]
+    fn apply_processor_cancels_and_still_stops() {
+        let a = long_tone(2);
+        let (mut p, stops) = delay_proc(100, true);
+        let pr = Progress::new();
+        pr.cancel();
+        assert!(matches!(apply_processor(&mut p, &a, 0..a.len(), 0, &pr), Err(Cancelled)));
+        assert_eq!(stops.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     /// An echo longer than the selection plus a second still gets its

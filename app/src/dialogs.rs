@@ -46,6 +46,16 @@ impl Form {
         t
     }
 
+    /// An edit field that handles Enter itself (`on_text_enter`) instead of
+    /// pressing OK.
+    pub fn text_enter(&self, label: &str, value: &str) -> TextCtrl {
+        self.label(label);
+        let t = TextCtrl::builder(&self.dlg).with_value(value).with_style(TextCtrlStyle::ProcessEnter).build();
+        t.set_accessibility_label(label);
+        self.grid.add(&t, 1, SizerFlag::Expand, 0);
+        t
+    }
+
     /// A multi-line edit field. Enter adds a line; Tab moves on.
     pub fn multiline(&self, label: &str, value: &str) -> TextCtrl {
         self.label(label);
@@ -99,6 +109,32 @@ impl Form {
         l.set_accessibility_label(label);
         self.grid.add(&l, 1, SizerFlag::Expand, 0);
         l
+    }
+
+    /// A list box in the given order.
+    pub fn list(&self, label: &str, items: &[&str]) -> ListBox {
+        self.label(label);
+        let l = ListBox::builder(&self.dlg).with_size(Size::new(360, 150)).build();
+        l.set_items(items);
+        l.set_accessibility_label(label);
+        self.grid.add(&l, 1, SizerFlag::Expand, 0);
+        l
+    }
+
+    /// A horizontal slider whose keys work the same everywhere: Up and Right
+    /// add one, Down and Left take one away, Page Up/Down a tenth, Home/End
+    /// the ends.
+    pub fn slider(&self, label: &str, min: i32, max: i32, value: i32) -> Slider {
+        self.label(label);
+        let s = Slider::builder(&self.dlg)
+            .with_min_value(min)
+            .with_max_value(max)
+            .with_value(value)
+            .with_natural_keys(true)
+            .build();
+        s.set_accessibility_label(label);
+        self.grid.add(&s, 1, SizerFlag::Expand, 0);
+        s
     }
 
     /// A row of buttons in the form, under the control before them.
@@ -995,16 +1031,21 @@ fn keys_text() -> String {
 }
 
 pub fn keys_help() {
+    show_text("Keyboard Commands", "Keyboard commands", &keys_text());
+}
+
+/// A read-only text to read through (arrow keys, say-all), with Close.
+pub fn show_text(title: &str, label: &str, body: &str) {
     let Some(f) = frame() else { return };
-    let dlg = Dialog::builder(&f, "Keyboard Commands")
+    let dlg = Dialog::builder(&f, title)
         .with_style(DialogStyle::DefaultDialogStyle | DialogStyle::ResizeBorder)
         .build();
     let text = TextCtrl::builder(&dlg)
-        .with_value(&keys_text().replace('\n', "\r\n"))
+        .with_value(&body.replace('\n', "\r\n"))
         .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly)
         .with_size(Size::new(560, 420))
         .build();
-    text.set_accessibility_label("Keyboard commands");
+    text.set_accessibility_label(label);
     let close = Button::builder(&dlg).with_id(ID_CANCEL).with_label("Close").build();
     let root = BoxSizer::builder(Orientation::Vertical).build();
     root.add(&text, 1, SizerFlag::Expand | SizerFlag::All, 8);

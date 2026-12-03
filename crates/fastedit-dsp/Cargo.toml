@@ -11,3 +11,7 @@ fastedit-core.workspace = true
 [build-dependencies]
 # Signalsmith Stretch (vendor/, MIT) through a small C ABI shim (cpp/).
 cc = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+# examples/memtest.rs reads the process's memory counters.
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

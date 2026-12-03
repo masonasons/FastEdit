@@ -156,6 +156,89 @@ pub struct Settings {
     pub presets_first: bool,
     /// Stopping (or reaching the end) puts varispeed back to normal.
     pub reset_speed_on_stop: bool,
+    /// Where sound data is kept (for sounds opened or edited after a
+    /// change).
+    pub storage: Storage,
+    /// Folder for the disk cache; `None` = `FastEdit` in the system's
+    /// temporary folder.
+    pub cache_dir: Option<PathBuf>,
+    /// Folders searched for VST3 and CLAP plugins besides the standard ones.
+    pub plugin_folders: Vec<PathBuf>,
+    /// What a plugin effect opens with.
+    pub plugin_view: PluginView,
+}
+
+/// What a plugin effect's dialog shows first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginView {
+    /// FastEdit's parameter list (slider and edit box).
+    #[default]
+    List,
+    /// The plugin's own window (the list is still there behind it).
+    Window,
+}
+
+impl PluginView {
+    pub const ALL: [PluginView; 2] = [PluginView::List, PluginView::Window];
+    fn key(self) -> &'static str {
+        match self {
+            PluginView::List => "list",
+            PluginView::Window => "window",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            PluginView::List => "FastEdit's parameter list",
+            PluginView::Window => "The plugin's own window",
+        }
+    }
+}
+
+/// Where sound data is kept (GoldWave's RAM or disk storage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Storage {
+    /// In memory: fastest.
+    #[default]
+    Ram,
+    /// In a disk cache the system can page out: for long sounds and many
+    /// undo steps on a machine short of memory.
+    Disk,
+}
+
+impl Storage {
+    pub const ALL: [Storage; 2] = [Storage::Ram, Storage::Disk];
+    fn key(self) -> &'static str {
+        match self {
+            Storage::Ram => "ram",
+            Storage::Disk => "disk",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Storage::Ram => "Keep sounds in memory (RAM)",
+            Storage::Disk => "Keep sounds in a disk cache (uses less memory)",
+        }
+    }
+}
+
+/// The disk cache folder these settings choose.
+pub fn cache_dir(s: &Settings) -> PathBuf {
+    s.cache_dir.clone().unwrap_or_else(fastedit_core::storage::default_cache_dir)
+}
+
+/// Put the storage setting into effect (at startup and when it changes)
+/// and remove disk cache files left by FastEdit runs that have ended. An
+/// error says why the disk cache can't be used (sounds then stay in RAM).
+pub fn apply_storage(s: &Settings) -> Result<(), String> {
+    use fastedit_core::storage;
+    let dir = cache_dir(s);
+    let result = match s.storage {
+        Storage::Ram => storage::set_disk_cache(None),
+        Storage::Disk => storage::set_disk_cache(Some(&dir)),
+    };
+    storage::remove_stale(&dir);
+    storage::remove_stale(&storage::default_cache_dir());
+    result.map_err(|e| format!("Could not use the disk cache folder {}: {e}. Sounds are kept in memory.", dir.display()))
 }
 
 /// What moving while stopped lets you hear (when `seek_audio` is on).
@@ -223,6 +306,12 @@ impl Default for Settings {
             remember_effect_settings: true,
             presets_first: false,
             reset_speed_on_stop: false,
+            // RAM is faster and writes nothing to disk; the cache is for
+            // long sounds on machines short of memory.
+            storage: Storage::Ram,
+            cache_dir: None,
+            plugin_folders: Vec::new(),
+            plugin_view: PluginView::List,
         }
     }
 }
@@ -303,6 +392,14 @@ impl Settings {
                     s.seek_audio_mode = SeekAudio::ALL.into_iter().find(|m| m.key() == v).unwrap_or_default();
                 }
                 "seek_audio_ms" => s.seek_audio_ms = v.parse::<u32>().unwrap_or(150).clamp(SEEK_MS.0, SEEK_MS.1),
+                "storage" => s.storage = Storage::ALL.into_iter().find(|m| m.key() == v).unwrap_or_default(),
+                "cache_folder" => s.cache_dir = opt(v).map(PathBuf::from),
+                "plugin_folder" => {
+                    if let Some(f) = opt(v) {
+                        s.plugin_folders.push(PathBuf::from(f));
+                    }
+                }
+                "plugin_view" => s.plugin_view = PluginView::ALL.into_iter().find(|m| m.key() == v).unwrap_or_default(),
                 _ => {}
             }
         }
@@ -314,7 +411,7 @@ impl Settings {
         std::fs::create_dir_all(path.parent().unwrap())?;
         let tf = TIME_FORMATS.iter().find(|t| t.0 == self.time_format).map_or("clock", |t| t.1);
         let wf = self.save_format.key();
-        let text = format!(
+        let mut text = format!(
             "# FastEdit settings\n\
              play1 = {}\nplay2 = {}\nplay3 = {}\n\
              scan_speed = {}\nroll_seconds = {}\nstop_moves_cursor = {}\nspace_stops = {}\n\
@@ -323,7 +420,8 @@ impl Settings {
              undo_limit = {}\nsave_format = {wf}\ndefault_zoom = {}\n\
              check_updates = {}\nupdate_channel = {}\n\
              channel_playback = {}\nseek_audio = {}\nseek_audio_markers = {}\nseek_audio_mode = {}\nseek_audio_ms = {}\n\
-             remember_effect_settings = {}\npresets_first = {}\nreset_speed_on_stop = {}\n",
+             remember_effect_settings = {}\npresets_first = {}\nreset_speed_on_stop = {}\n\
+             storage = {}\ncache_folder = {}\n",
             self.play[0].key(),
             self.play[1].key(),
             self.play[2].key(),
@@ -353,7 +451,13 @@ impl Settings {
             self.remember_effect_settings,
             self.presets_first,
             self.reset_speed_on_stop,
+            self.storage.key(),
+            self.cache_dir.as_deref().map(|p| p.display().to_string()).unwrap_or_default(),
         );
+        text.push_str(&format!("plugin_view = {}\n", self.plugin_view.key()));
+        for f in &self.plugin_folders {
+            text.push_str(&format!("plugin_folder = {}\n", f.display()));
+        }
         std::fs::write(path, text)
     }
 }
@@ -396,6 +500,30 @@ impl Page {
         let n = crate::number::NumberField::new(&self.panel, label, min, max, value, step, digits);
         self.grid.add(&n.text, 1, SizerFlag::Expand, 0);
         n
+    }
+
+    fn text(&self, label: &str, value: &str) -> TextCtrl {
+        self.label(label);
+        let t = TextCtrl::builder(&self.panel).with_value(value).build();
+        t.set_accessibility_label(label);
+        self.grid.add(&t, 1, SizerFlag::Expand, 0);
+        t
+    }
+
+    fn list(&self, label: &str) -> ListBox {
+        self.label(label);
+        let l = ListBox::builder(&self.panel).with_size(Size::new(420, 120)).build();
+        l.set_accessibility_label(label);
+        self.grid.add(&l, 1, SizerFlag::Expand, 0);
+        l
+    }
+
+    /// A button in the control column (its text is its label).
+    fn button(&self, label: &str) -> Button {
+        self.grid.add_spacer(0);
+        let b = Button::builder(&self.panel).with_label(label).build();
+        self.grid.add(&b, 1, SizerFlag::Left, 0);
+        b
     }
 
     fn checkbox(&self, label: &str, value: bool) -> CheckBox {
@@ -561,6 +689,97 @@ pub fn show() {
         p.choice("Update channel", &channel_labels, Channel::ALL.iter().position(|c| *c == cur.update_channel).unwrap_or(0));
     p.finish();
 
+    // --- Plugins
+    let p = Page::new(&book, "Plugins");
+    let folder_list = p.list("Plugin folders (the standard ones are always searched)");
+    let add_folder = p.button("&Add Folder...");
+    let remove_folder = p.button("&Remove Folder");
+    let view_labels = strings(PluginView::ALL.iter().map(|m| m.label()));
+    let plugin_view = p.choice(
+        "Plugin effects open with",
+        &view_labels,
+        PluginView::ALL.iter().position(|m| *m == cur.plugin_view).unwrap_or(0),
+    );
+    p.finish();
+    // Your folders, then the standard ones (marked, and not removable).
+    let user_folders: std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(cur.plugin_folders.clone()));
+    let standard = fastedit_plugins::default_folders();
+    let fill_folders = {
+        let (user_folders, standard) = (user_folders.clone(), standard.clone());
+        move |select: usize| {
+            let mut items: Vec<String> = user_folders.borrow().iter().map(|f| f.display().to_string()).collect();
+            items.extend(standard.iter().map(|f| format!("{} (standard)", f.display())));
+            let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+            folder_list.set_items(&refs);
+            if !items.is_empty() {
+                folder_list.set_selection(select.min(items.len() - 1) as u32, true);
+            }
+        }
+    };
+    fill_folders(0);
+    {
+        let (user_folders, fill) = (user_folders.clone(), fill_folders.clone());
+        add_folder.on_click(move |_| {
+            let d = DirDialog::builder(&dlg, "Choose a folder with plugins in it", "").build();
+            if d.show_modal() == ID_OK
+                && let Some(path) = d.get_path()
+            {
+                let path = PathBuf::from(path);
+                let mut f = user_folders.borrow_mut();
+                if !f.contains(&path) {
+                    f.push(path);
+                }
+                let at = f.len() - 1;
+                drop(f);
+                fill(at);
+            }
+            folder_list.set_focus();
+        });
+    }
+    {
+        let (user_folders, fill) = (user_folders.clone(), fill_folders.clone());
+        remove_folder.on_click(move |_| {
+            let Some(i) = folder_list.get_selection().map(|i| i as usize) else { return };
+            let n = user_folders.borrow().len();
+            if i < n {
+                let gone = user_folders.borrow_mut().remove(i);
+                fill(i);
+                with(|s| s.say(&format!("Removed {}", gone.display())));
+            } else {
+                with(|s| s.say("The standard plugin folders are always searched"));
+            }
+            folder_list.set_focus();
+        });
+    }
+
+    // --- Advanced
+    let p = Page::new(&book, "Advanced");
+    let storage_labels = strings(Storage::ALL.iter().map(|m| m.label()));
+    let storage = p.choice(
+        "Sound data (applies to sounds opened or edited from now on)",
+        &storage_labels,
+        Storage::ALL.iter().position(|m| *m == cur.storage).unwrap_or(0),
+    );
+    let cache_folder = p.text(
+        &format!("Disk cache folder (blank for {})", fastedit_core::storage::default_cache_dir().display()),
+        &cur.cache_dir.as_deref().map(|d| d.display().to_string()).unwrap_or_default(),
+    );
+    let browse = p.button("Browse for the disk cache folder...");
+    p.finish();
+    browse.on_click(move |_| {
+        let start = opt(&cache_folder.get_value())
+            .map(PathBuf::from)
+            .unwrap_or_else(fastedit_core::storage::default_cache_dir);
+        let d = DirDialog::builder(&dlg, "Choose the disk cache folder", &start.display().to_string()).build();
+        if d.show_modal() == ID_OK
+            && let Some(path) = d.get_path()
+        {
+            cache_folder.set_value(&path);
+        }
+        cache_folder.set_focus();
+    });
+
     // --- Buttons
     let root = BoxSizer::builder(Orientation::Vertical).build();
     root.add(&book, 1, SizerFlag::Expand | SizerFlag::All, 8);
@@ -614,9 +833,18 @@ pub fn show() {
             remember_effect_settings: remember_fx.is_checked(),
             presets_first: presets_first.is_checked(),
             reset_speed_on_stop: reset_speed.is_checked(),
+            storage: Storage::ALL[sel(&storage)],
+            cache_dir: opt(&cache_folder.get_value()).map(PathBuf::from),
+            plugin_folders: user_folders.borrow().clone(),
+            plugin_view: PluginView::ALL[sel(&plugin_view)],
         };
         dlg.destroy();
+        let folders_changed = new.plugin_folders != cur.plugin_folders;
         with(|s| s.apply_settings(new));
+        // New plugin folders: look in them now.
+        if folders_changed {
+            crate::plugins::scan_now(false);
+        }
     } else {
         dlg.destroy();
     }
@@ -651,6 +879,17 @@ mod tests {
         assert_eq!(PlayMode::AroundCursor.resolve(&d, 500).1, 4500..5500);
         d.set_selection(0, 0);
         assert_eq!(PlayMode::Selection.resolve(&d, 500).1, 5000..10_000);
+    }
+
+    #[test]
+    fn sounds_stay_in_ram_by_default() {
+        let s = Settings::default();
+        assert_eq!(s.storage, Storage::Ram);
+        assert_eq!(s.cache_dir, None);
+        assert_eq!(cache_dir(&s), fastedit_core::storage::default_cache_dir());
+        for m in Storage::ALL {
+            assert_eq!(Storage::ALL.into_iter().find(|x| x.key() == m.key()), Some(m));
+        }
     }
 
     #[test]

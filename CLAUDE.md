@@ -17,6 +17,7 @@ checked).
 | `fastedit-dsp::fastplay` | `crates/fastedit-dsp/src/fastplay/` | Rust ports of **FastPlay**'s effects (the user's own player, source at `C:\stuff\fastplay`): `reverb.rs` (Simple FDN reverb), `efx.rs` (Advanced/EFX "Room Reverb"), `basic.rs` (echo, EQ, compressor, Auto Gain, Reduce Vocals, stereo width), `dsp.rs` (shared helpers). |
 | `fastedit-engine` | `crates/fastedit-engine` | Playback via cpal. UI thread → audio callback over a wait-free `rtrb` queue (`Cmd`); the callback never locks or allocates; retired objects come back through a garbage queue. `examples/play.rs` plays a file on the real device. |
 | `fastedit-speech` | `crates/fastedit-speech` | Speech/braille through **Prism** (`prismer` crate, statically linked). |
+| `fastedit-plugins` | `crates/fastedit-plugins` | Hosting CLAP (clack-host), VST3 (vst3 crate) and, on macOS, Audio Unit effect plugins: scanning, `Plugin` (UI thread), `PluginProcessor` (a `fastedit_dsp::Processor`). No UI deps. See "Plugins". Test fixture plugin: `crates/fastedit-plugins/tests/fixtures/gain`. |
 | `fastedit` (app) | `app` | wxDragon (wxWidgets) UI. `state.rs` (App state, menus, transport, editing), `keys.rs` (keyboard model + menu dispatch), `settings.rs` (Settings model, ini persistence, Ctrl+Comma dialog), `effect_dialog.rs` (generic effect/generator dialog with presets and live preview), `effects_menu.rs` (GoldWave-style Effect menu layout), `generate.rs` (placing generated audio: insert / replace selection / mix, or a new sound), `tts.rs` (Tools > Text to Speech), `number.rs` (accessible number field), `dialogs.rs` (small forms, keyboard help). `build.rs` embeds the commit and, on Windows, the manifest and version resource (shipfitter). |
 | `xtask` | `xtask` | Packaging and release tasks, `cargo xtask package` / `keygen` / `verify` (accessware's **shipfitter**). See "Packaging and releases". |
 
@@ -52,6 +53,10 @@ checked).
   `app/macos/FastEdit.entitlements` and `NSAppleEventsUsageDescription` in the
   Info.plist: Prism speaks to VoiceOver via Apple Events, which the hardened
   runtime blocks without them (speech would silently fail in signed builds).
+- **Keep `com.apple.security.cs.disable-library-validation`** there too:
+  hosting CLAP/VST3 plugins loads other developers' libraries, which the
+  hardened runtime's library validation refuses (every plugin would fail to
+  load in signed builds).
 - Don't put Windows-only settings in `.cargo/config.toml` `[env]` (it can't be
   scoped per target): the VS CMake generator lives in `build.cmd` for that
   reason.
@@ -141,7 +146,9 @@ checked).
 
 - `Effect` (static description: id, menu name, `params()`, `presets()`,
   `render()`, `create()`), `Processor` (runtime: `set_params`, `reset`,
-  `process(pos, &mut [&mut [f32]])`, `latency()`).
+  `process(pos, &mut [&mut [f32]])`, `latency()`, `stop()`: a no-op for
+  built-ins; hosted plugins leave their processing state there, on the
+  processing thread).
 - **Processors are realtime-safe:** no allocation, locking or blocking in
   `process`/`set_params`; allocate everything in `create` for the maximum
   parameter values. Parameters change live during preview, so smooth them.
@@ -159,6 +166,17 @@ checked).
   randomise live changes across them.
 - `presets()`: each preset holds one value per param, in `params()` order. The
   dialog shows a Preset list first; editing a value by hand flips it to Custom.
+- **Effect dialogs are a parameter list** (`effect_dialog::show`): a
+  "Settings" list of the visible params ("Delay: 120 ms"), a slider for the
+  selected one (natural keys; one position per `step` of the normal range,
+  so arrows move a step; its label follows the param) whose accessible
+  value is the value in words (`set_accessibility_value`, set inside the
+  slider event like FastRoute's MSAA annotation, so one value is read and
+  nothing extra is spoken; Linux reads the position), and under it only the selected param's own field (NumberField /
+  Choice / CheckBox) for exact or out-of-range values. Left/Right in the
+  list step the selected param. The fields stay the source of truth (the
+  30 ms timer feeds preview, presets/Custom and the list text). Helpers
+  `value_text`, `slider_place`, `slider_value`, `step_value` are tested.
 - **Your presets** (`app/src/presets.rs`, tested): Add Preset / Remove
   Preset in every effect and generator dialog. One text file each,
   `<config>/Presets/<effect id>/<name>.fepreset` (`effect =`, `name =`, then
@@ -257,6 +275,30 @@ checked).
   is cheap to clone). Text to Speech isn't wrapped: Prism synthesis needs
   the UI thread's speech context and can't be cancelled mid-call.
 
+## Memory: RAM or disk cache
+
+- Settings > Advanced "Keep sound data in" RAM (default) or a disk cache
+  (GoldWave's storage option), plus the cache folder (blank =
+  `storage::default_cache_dir()`; Browse). `settings::apply_storage` runs
+  at startup and when it changes; already-loaded sounds stay where they are.
+- `fastedit_core::storage` (tested, `tests/disk_cache.rs` in core and dsp):
+  with the cache on, each new `Block` (over `MIN_DISK_BYTES`) is written
+  once to its own file in this run's session folder and read through a
+  read-only memory map, so the OS can drop its pages. Files go with their
+  block (delete-on-close on Windows, unlinked after mapping on Unix);
+  `shutdown()` in the close handler; `remove_stale` clears folders of runs
+  that are gone (each holds a lock file). A failed write keeps the block
+  in RAM and `take_error()` says why.
+- Undo is the big RAM cost (a whole-sound effect keeps a full copy).
+  Partial-channel edits, mix and crossfade work in chunks so they don't
+  copy every channel. Build planar buffers with
+  `(0..ch).map(|_| Vec::with_capacity(n))`, never `vec![Vec::with_capacity(n); ch]`
+  (clone drops the capacity, so it regrows).
+- The engine's prefetch thread touches the pages just ahead of (and
+  behind) the play position so page faults on mapped audio don't land on
+  the audio thread. `cargo run -p fastedit-dsp --example memtest` measures
+  peak memory.
+
 ## Tools menu (generators)
 
 - Generators (`fastedit-dsp/src/generators.rs`: Tone, FM Synthesis) are
@@ -265,11 +307,230 @@ checked).
   when a sound is open, Placement. Preview swaps the engine's source for
   silence of that length; closing the dialog calls `sync_engine()` to restore
   the sound. With no sound open the result becomes a new 44.1 kHz stereo sound.
+- FM Synthesis (`fm_synth`) is 4-operator, DX-style: 8 classic algorithms
+  (stacks, pairs, one-to-three, additive), per operator ratio or fixed Hz,
+  level, ADSR; feedback on operator 4; 11 presets.
+- Tools > DTMF Tones (`app/src/dtmf.rs`, synthesis `fastedit_dsp::dtmf`,
+  tested): its own Form dialog (digits text, tone and gap length, volume,
+  Placement), since effect params can't hold text. Spaces, dashes,
+  brackets, `+` are ignored; a comma pauses a second; other characters are
+  refused. F4 previews once.
 - Text to Speech renders through Prism's `speak_to_memory` (OneCore and SAPI
   on Windows), via `Speech::synth_backends` / `synth_info` / `synthesize`.
   Prism's "No Speech" placeholder backend is hidden.
   `cargo run -p fastedit-speech --example synth` lists voices and renders a
   test sentence.
+
+## Plugins (`fastedit-plugins`)
+
+Ported from FastRoute's `src/plugins` (`C:\git\FastRoute`): same call
+sequences and fixes (modules never unloaded; instruments left out of scans;
+a block the plugin fails passes through unchanged; VST3 halves connected
+directly; program-change params hidden). Pinned `clack-host`/
+`clack-extensions` 0.2.0 and `vst3` 0.3.0.
+
+- **Scanning:** `default_folders()` (standard CLAP/VST3 folders + `CLAP_PATH`)
+  plus the user's, `find_modules`, and `scan(folders, &mut cache, scanner,
+  progress) -> ScanReport`. Loading runs plugin code, so the app's scanner is
+  `|p| scan_in_child(p, timeout)`: it runs `fastedit --scan-plugin <path>`
+  (`SCAN_ARG`), whose `main` must call `scan_child_main(path)` before any UI
+  and exit with its code; the result is one marked JSON line on stdout. A
+  hang is killed at the timeout; a crash is reported. `ScanCache`
+  (`load_cache`/`save_cache`, JSON, keyed by path + library mtime + size)
+  keeps failures too, so a bad module isn't reloaded until it changes.
+  `PluginDesc` (format, id = CLAP id, VST3 class id hex or AU codes, name, vendor,
+  version, path, is_effect, features) is what to store to find a plugin again.
+- **`Plugin` is UI-thread only** (not `Send`): `load(desc, rate, max_block,
+  channels)`, `params()`, `value`/`set_value`, `value_text`/`text_to_value`
+  (show and speak the plugin's own text), `latency`/`tail` (as of the last
+  activation), `save_state`/`load_state`, editor (`has_editor`,
+  `open_editor(ParentWindow::Win32/Cocoa/X11)`, `close_editor`; Windows is the
+  checked path, VST3 on Linux says not supported), and **`poll()` every tick**
+  (CLAP main-thread callbacks; reports params the plugin changed, restart
+  requests, editor resizes).
+- **Values:** CLAP and AU plain values (`ParamInfo` min/max/default in the
+  plugin's units), VST3 normalised 0–1. `ParamInfo::steps`/`is_enum` mark choices.
+- **`processor(ProcessMode::Realtime | Offline)`** activates and returns a
+  `PluginProcessor` (`Send`, realtime-safe `Processor`); one at a time
+  (`Error::InUse` until the last is dropped). `set_value` reaches it through
+  an rtrb queue at its next block. It starts processing on its first block
+  and **stops in `Processor::stop()`** on the processing thread: the engine
+  calls `stop()` before retiring a replaced preview processor, and
+  `fastedit_dsp::apply_processor(proc, audio, range, tail_frames, progress)`
+  (offline render with latency compensation and tail, like `apply_with`)
+  calls it at the end. Then drop it anywhere; the `Plugin` deactivates on its
+  next call. Drop processors before their `Plugin` (wait for the engine's
+  garbage queue): a plugin dropped with its processor out is leaked, not
+  destroyed under it.
+- Channels: 0/1 are the pair (mono material feeds a stereo plugin on both
+  sides and averages the output; a mono plugin gets stereo mixed down),
+  2.. pass through delayed by the latency.
+- Tests (`tests/plugins.rs`) build the fixture (a CLAP + VST3 gain in one
+  cdylib) with a nested `cargo build` into `target/tmp/plugin-fixture`, copy
+  it to `Gain.clap`/`Gain.vst3`/`Bundle.vst3`, and load, play, change
+  params mid-stream, save/load state, render offline and scan (in-process
+  and in a child process) for real.
+- **CLAP presets** (`src/clap_presets.rs`, tested; feature
+  `preset-discovery`): `Plugin::presets` asks the module's
+  `clap_preset_discovery_factory` (same `PluginEntry` the plugin came from)
+  on the UI thread: each provider is created, declares file types and
+  locations to our indexer, gets `get_metadata` once for a plugin-internal
+  location and once per file in a file location (a folder is walked up to
+  6 deep, sorted, files whose extension a file type declared; every file
+  if none), then is destroyed. Kept: presets naming this plugin's CLAP id,
+  or naming none when the module holds one plugin. Category = location
+  name (only when presets came from more than one location) / subfolder /
+  file name (a file holding several); nameless ones take the file name.
+  Capped (`Limits`: 5000 presets, 10 000 files, 50 000 folder entries,
+  8 s). Loading is `preset-load` `from_location` (only offered when the
+  plugin has it); the host's `on_error` makes it fail with the plugin's
+  message; then every param is reported changed. `Plugin::load_preset`
+  then runs 8 × 512 silent frames when no processor is out (`absorb`):
+  Surge XT applies a loaded patch on its audio thread after ~600 frames.
+  Fixture: built-in Quiet/Loud/Late/Broken and `.fegain` files in "Gain
+  Presets" beside the module. Real plugins: Surge XT Effects has no
+  discovery factory (0 presets); the Surge XT synth (not loadable from the
+  app, it's an instrument) lists 3560 file presets in ~1 s (3.7 s cold)
+  and loads them; its values update over the next few polls (rescan).
+- **`fastedit_plugins::shutdown()`** at exit (the frame's close handler,
+  and the scan child) calls each module's `ExitDll` / `ModuleExit` /
+  `bundleExit` and CLAP `deinit`. Without it Native Instruments' Raum
+  crashed the process on exit (access violation after `main` returned).
+- `cargo run -p fastedit-plugins --example try_plugin -- <module>...` loads
+  real plugins headless (scan child, params with their text, set/parse a
+  value, state, offline render, shutdown). Checked on Windows: Surge XT
+  Effects (CLAP and VST3), NI Raum, Solid EQ, Solid Dynamics. NI's
+  `text_to_value` returns wrong values ("-17.9 dB" → 0.0), hence the
+  cross-check in the dialog.
+
+### Audio Units (macOS)
+
+- `src/au/`: `mod.rs` is plain logic built and tested on every OS (ids,
+  pseudo paths, name/version/unit text, parameter classification,
+  `.aupreset` key matching); `host.rs` (plugin + processor), `cocoa.rs`
+  (editor view), `ffi.rs` (hand-written AudioToolbox / CoreFoundation /
+  objc runtime declarations, no new crates) are `cfg(target_os = "macos")`.
+  Elsewhere `Inner::Au` doesn't exist and `Plugin::load` says NotSupported.
+- **Scanning:** effects (`aufx`) and music effects (`aumf`) only. They're
+  components, not files, so `default_folders()` on macOS adds the pseudo
+  folder `AU_FOLDER` = "Audio Units", which `find_modules` expands (listing
+  the system registry in process, no plugin code) into one pseudo module
+  per component, `Audio Units/aufx:dely:appl/Apple: AUDelay`. Each is scanned
+  like any module: `scan_in_child` runs the child with that path, which opens
+  the component (`AudioComponentInstanceNew`, stereo/mono float formats,
+  `AudioUnitInitialize`) and returns the desc. The cache stamp is the
+  component's version (size 0). The app needed no changes: it goes through
+  `default_folders()`; menu labels read "Name (AU)", commands
+  `plugin:au:aufx:dely:appl`, state files `au_aufx_dely_appl.state`.
+- **Ids:** `type:subtype:manufacturer` four-char codes; a code that isn't
+  plain letters/digits/`_`/`-` is written `0x` + 8 hex digits (so ids never
+  hold spaces, colons or `=`). Name/vendor from "Manufacturer: Name";
+  version `0xMMMMmmbb` → "M.m.b". Features "Effect"/"Music Effect" (+"AUv3").
+- **Plugin:** one `AudioUnit` serves both threads. Stream formats are set
+  (non-interleaved f32 at the material's rate; stereo, or mono for mono
+  material, else the nearest combination it takes), `MaximumFramesPerSlice`
+  = max_block, and it's initialised at load and stays so; `processor()`
+  sets `OfflineRender`, resets, reads `Latency`/`TailTime` (seconds; over
+  an hour = infinite) and installs the render callback, which reads the
+  processor's boxed input buffers. Values are the unit's plain values;
+  `set_value` goes through the processor's queue (applied with
+  `AudioUnitSetParameter` at its next block) or straight to the unit when
+  none exists, and the plugin's own view is told at the next `poll`
+  (`AUParameterListenerNotify`, our listener as sender). Params: indexed →
+  steps + `is_enum` with `ParameterValueStrings`; boolean → one step;
+  read-only = readable-not-writable or meter; clumps → group. Text:
+  value strings, `ParameterStringFromValue`/`ValueFromString` when the
+  param says it has strings, else number + unit. Plugin-made changes come
+  from an `AUEventListener` on the main run loop (common modes, so modal
+  dialogs get them); a property listener flags parameter-list and latency
+  changes. State = `ClassInfo` as a binary plist.
+- **Presets:** factory (`FactoryPresets` → `BuiltinPreset::Au { number }`,
+  loaded with `PresentPreset`, falling back to `CurrentPreset`);
+  `.aupreset` files in `~/Library/Audio/Presets/<vendor>/<name>` and
+  `/Library/Audio/Presets/...` (and `extra`), matched by their
+  `type`/`subtype`/`manufacturer` numbers and loaded via `ClassInfo`;
+  `save_preset` writes an XML `.aupreset` (ClassInfo + `name`) to the
+  user folder (`user_preset_folder`).
+- **Editor:** `kAudioUnitProperty_CocoaUI` only (the view factory class from
+  its bundle, `uiViewForAudioUnit:withSize:`, added to the given NSView);
+  Apple's generic view is not used. AUv3 extensions run through the v2
+  bridge, so they process but show no editor (no `requestViewController`),
+  and ones flagged as needing asynchronous instantiation fail to scan.
+- **Verified:** only that it type-checks for `aarch64-apple-darwin` and
+  `x86_64-apple-darwin` (and clippy) via a scratch crate that compiles the
+  plugins crate against a stub `fastedit-dsp` (the real one's C++ build
+  can't target macOS from Windows); the pure logic is unit-tested on
+  Windows. **Never run on a Mac.** To try it there: `cargo test -p
+  fastedit-plugins` (a scan test expects Apple's AUDelay to be listed), then
+  `cargo run -p fastedit-plugins --example try_plugin -- "Audio Units/aufx:dely:appl"`
+  (AUDelay), `.../aufx:mrev:appl` (AUMatrixReverb), `.../aufx:nbeq:appl`
+  (AUNBandEQ), or `"Audio Units"` for every effect: check params and their
+  text, a factory preset, state, the `.aupreset` round trip and that the
+  render changed the sound. Then in the app: Scan for Plugins, an AU's
+  dialog with VoiceOver, preview, apply, a third-party AU's own window.
+
+### Plugins in the app
+
+- `app/src/plugins.rs` (tested): the list (`plugins::list()`, from
+  `<config>/plugins.json`, sorted by name, each format+id once), Effects >
+  Plugins (Scan for Plugins = new/changed modules, Rescan All = forget the
+  cache incl. failures; then the plugins at `ids::PLUGIN_BASE + i`, swapped
+  in place after a scan like the Window menu), keymap commands
+  `plugin:<clap|vst3>:<id>` (category Plugins; keys for plugins that are
+  missing are kept in `keys.ini`), remembered state per plugin in
+  `<config>/PluginStates/<format>_<id>.state`. Scans run modules in child
+  processes (`main` handles `--scan-plugin` before wx), 30 s timeout,
+  progress dialog with cancel; new failures are listed in a text dialog.
+- Settings > Plugins: your extra folders (list + Add / Remove; standard
+  folders listed as "(standard)" and not removable; changing them rescans),
+  and "Plugin effects open with" FastEdit's parameter list (default) or the
+  plugin's own window.
+- `app/src/plugin_dialog.rs` (helpers tested): Parameters list ("Name:
+  plugin's text", hidden / read-only / bypass params left out), slider for
+  the selected one (100 positions, or one per step; accessible value = the
+  plugin's text, set in the slider event like the effect dialog), an edit
+  box (Enter or leaving it applies; numbers go through the plugin's parser
+  *and* `find_value`, a monotonic search of its text, whichever reads
+  closer; option names match too), Left/Right in the list step and speak.
+  Plugin Window (Windows/macOS only: `get_handle()` as HWND/NSView; Linux
+  says not yet) is a nested modal dialog with Back / Preview / Stop / Apply
+  / Cancel Effect; with the Window setting it opens by itself via a
+  one-shot timer. A 30 ms timer polls the plugin (CLAP main-thread work,
+  values it changed, `params_changed`, restart, editor resize).
+- Preview hands the engine `processor(Realtime)` once and keeps it there;
+  on close `finish_preview` stops, `set_processor(None)` and polls the
+  engine up to 2 s for it to come back; `apply` then renders
+  `processor(Offline)` with `apply_processor` on a `progress::run` worker
+  (tail capped at 30 s) and, if the realtime one never came back, loads a
+  fresh instance with the saved state. Repeat / Reopen Last Effect work
+  for plugins (`effect_dialog::LastEffect::Plugin`).
+- **Presets** (`fastedit-plugins/src/presets.rs`, tested; `Plugin::presets(extra)`,
+  `load_preset`, `load_preset_file`, `save_preset(dir, name)`,
+  `user_preset_folder`): the plugin's own (VST3: the program list of the
+  program-change parameter's unit via IUnitInfo, else that parameter's
+  value texts; chosen by setting the parameter; CLAP: preset discovery;
+  AU: factory presets) and files: `.vstpreset` (read from / saved to the
+  standard VST3 folders, Documents\VST3 Presets\<vendor>\<name> etc.,
+  matched by class id; files write the *canonical* id, which on Windows
+  is the COM-swapped form of our in-memory hex: `canonical_cid`) and
+  FastEdit's `.feplugin` (header lines + raw state) in
+  `<config>/Presets/plugin_<format>_<id>` for formats with no file of
+  their own. The dialog's Presets list (sorted, Custom first, labels made
+  unique by `preset_labels`; Add / Remove for your own files only; hand
+  edits and the plugin's own changes flip it to Custom, except for 10
+  ticks after a load) follows "Put the Presets list first".
+- **Unprocessed changes:** a VST3 keeps its state in the component, which
+  only hears parameter changes when it processes. `Plugin` tracks
+  `pending` (values set with no processor out) and `save_state` first runs
+  a short silent run (`absorb`: 8 × 512 frames; Surge applies a loaded preset only after ~600); `load_state` does too for VST3
+  (Native Instruments' controllers only learn loaded values from what the
+  component reports while processing). Without it a remembered state or a
+  saved preset held the old values (Raum: 29 ms saved, 0 ms back).
+- NI's Solid EQ `getParamStringByValue` ignores the value it's given (0.3,
+  0.8, 1.0 all read "30 Hz"): the plugin's bug, the normalised values
+  round-trip correctly. `examples/preset_roundtrip.rs` checks save → change
+  → load on a real plugin.
+- Not done: editors on Linux, side-chains.
 
 ## Playback engine notes
 

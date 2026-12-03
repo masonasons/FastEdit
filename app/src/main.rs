@@ -11,6 +11,7 @@
 
 mod dialogs;
 mod docs;
+mod dtmf;
 mod effect_dialog;
 mod effects_menu;
 mod generate;
@@ -19,6 +20,8 @@ mod keymap;
 mod keymap_dialog;
 mod keys;
 mod number;
+mod plugin_dialog;
+mod plugins;
 mod presets;
 mod progress;
 mod settings;
@@ -29,6 +32,13 @@ mod updates;
 use wxdragon::prelude::*;
 
 fn main() {
+    // `fastedit --scan-plugin <module>`: the plugin scanner's child process
+    // (see `plugins.rs`). It loads one module, prints what's in it and
+    // exits, before any window or audio is set up.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.len() == 3 && args[1] == fastedit_plugins::SCAN_ARG {
+        std::process::exit(fastedit_plugins::scan_child_main(std::path::Path::new(&args[2])));
+    }
     let _ = wxdragon::main(|_app| {
         let frame = Frame::builder().with_title("FastEdit").with_size(Size::new(900, 500)).build();
         state::build_ui(frame);

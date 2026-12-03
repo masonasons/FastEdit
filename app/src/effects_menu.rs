@@ -130,8 +130,27 @@ pub fn build() -> Menu {
             }
         }
     }
+    // VST3 and CLAP plugins found by a scan (filled in by `plugins`).
+    let plugins = Menu::builder().build();
+    plugins.append(
+        ids::PLUGIN_SCAN,
+        &l(ids::PLUGIN_SCAN, "&Scan for Plugins..."),
+        "Look for new or updated VST3 and CLAP plugins",
+        ItemKind::Normal,
+    );
+    plugins.append(
+        ids::PLUGIN_RESCAN,
+        &l(ids::PLUGIN_RESCAN, "&Rescan All Plugins..."),
+        "Load every plugin again, including ones that failed before",
+        ItemKind::Normal,
+    );
+    plugins.append_separator();
+    crate::plugins::fill_menu(&plugins);
+    menu.append_submenu(plugins, PLUGINS_LABEL, "VST3 and CLAP effects");
     menu
 }
+
+const PLUGINS_LABEL: &str = "&Plugins";
 
 #[cfg(test)]
 mod tests {
@@ -186,7 +205,7 @@ mod tests {
             })
             .collect();
         // The repeat/reopen items above the effects share the menu.
-        top.extend(["Repe&at Last Effect", "Reope&n Last Effect..."]);
+        top.extend(["Repe&at Last Effect", "Reope&n Last Effect...", PLUGINS_LABEL]);
         check_unique(&top);
         for e in LAYOUT {
             if let Sub(_, items) = e {

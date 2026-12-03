@@ -1,4 +1,4 @@
-﻿//! Generic, accessible parameter dialog for any effect, with realtime
+//! Generic, accessible parameter dialog for any effect, with realtime
 //! preview: F4 loops the selection through the effect, F8 stops. Parameter
 //! changes are sent to the audio thread as they happen.
 
@@ -22,15 +22,32 @@ thread_local! {
     /// Last generator length (seconds), shared by all generators.
     static GEN_SECONDS: std::cell::Cell<f64> = const { std::cell::Cell::new(2.0) };
     /// The last effect applied, with its settings (Repeat / Reopen Last Effect).
-    static LAST_APPLIED: RefCell<Option<(&'static dyn Effect, Vec<f32>)>> = const { RefCell::new(None) };
+    static LAST_APPLIED: RefCell<Option<LastEffect>> = const { RefCell::new(None) };
+}
+
+/// What Repeat / Reopen Last Effect use.
+#[derive(Clone)]
+enum LastEffect {
+    Builtin(&'static dyn Effect, Vec<f32>),
+    /// A plugin and the state it was applied with.
+    Plugin(fastedit_plugins::PluginDesc, Option<Vec<u8>>),
+}
+
+/// Remember a plugin as the last effect applied.
+pub fn set_last_plugin(desc: fastedit_plugins::PluginDesc, state: Option<Vec<u8>>) {
+    LAST_APPLIED.with(|l| *l.borrow_mut() = Some(LastEffect::Plugin(desc, state)));
 }
 
 /// Edit > Repeat Last Effect (Ctrl+R): apply the last effect again with the
 /// same settings to the selection (or whole sound), without its dialog.
 pub fn repeat_last() {
-    let Some((effect, values)) = LAST_APPLIED.with(|l| l.borrow().clone()) else {
-        with(|s| s.say("No effect to repeat yet"));
-        return;
+    let (effect, values) = match LAST_APPLIED.with(|l| l.borrow().clone()) {
+        Some(LastEffect::Builtin(e, v)) => (e, v),
+        Some(LastEffect::Plugin(desc, state)) => return crate::plugin_dialog::repeat(desc, state),
+        None => {
+            with(|s| s.say("No effect to repeat yet"));
+            return;
+        }
     };
     let Some(Some((audio, range))) = with(|s| {
         if !s.need_doc() {
@@ -54,7 +71,8 @@ pub fn repeat_last() {
 /// says: that's the point of this command).
 pub fn reopen_last() {
     match LAST_APPLIED.with(|l| l.borrow().clone()) {
-        Some((effect, values)) => run_with(effect, Some(values)),
+        Some(LastEffect::Builtin(effect, values)) => run_with(effect, Some(values)),
+        Some(LastEffect::Plugin(desc, state)) => crate::plugin_dialog::run_with(desc, state),
         None => {
             with(|s| s.say("No effect used yet"));
         }
@@ -118,6 +136,86 @@ fn same_values(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0))
 }
 
+/// "Delay (ms)": a setting's name with its unit.
+fn param_label(p: &fastedit_dsp::ParamSpec) -> String {
+    if p.unit.is_empty() { p.name.to_string() } else { format!("{} ({})", p.name, p.unit) }
+}
+
+/// A setting's value as said and shown: "120 ms", "Rate", "on".
+fn value_text(p: &fastedit_dsp::ParamSpec, v: f32) -> String {
+    match p.kind {
+        ParamKind::Number { digits, .. } => {
+            let mut s = format!("{v:.*}", digits as usize);
+            if s.contains('.') {
+                s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+            }
+            if s == "-0" {
+                s = "0".into();
+            }
+            if p.unit.is_empty() { s } else { format!("{s} {}", p.unit) }
+        }
+        ParamKind::Choice(opts) => opts.get(v.round().max(0.0) as usize).copied().unwrap_or("").to_string(),
+        ParamKind::Toggle => if v >= 0.5 { "on" } else { "off" }.to_string(),
+    }
+}
+
+/// A Settings list row: "Delay: 120 ms".
+fn param_text(p: &fastedit_dsp::ParamSpec, v: f32) -> String {
+    format!("{}: {}", p.name, value_text(p, v))
+}
+
+/// Slider steps for a number setting: one per step of its normal range.
+fn number_steps(min: f32, max: f32, step: f32) -> i32 {
+    if max <= min {
+        return 1;
+    }
+    (((max - min) / step.max(1e-6)).round() as i32).clamp(1, 10_000)
+}
+
+/// The slider's maximum and position for setting `p` at `v`.
+fn slider_place(p: &fastedit_dsp::ParamSpec, v: f32) -> (i32, i32) {
+    match p.kind {
+        ParamKind::Number { min, max, step, .. } => {
+            let n = number_steps(min, max, step);
+            let pos = if max > min { ((v - min) / (max - min) * n as f32).round() as i32 } else { 0 };
+            (n, pos.clamp(0, n))
+        }
+        ParamKind::Choice(opts) => ((opts.len() as i32 - 1).max(1), v.round() as i32),
+        ParamKind::Toggle => (1, (v >= 0.5) as i32),
+    }
+}
+
+/// The value slider position `pos` means for setting `p`. A number outside
+/// its normal range (typed to a hard limit) keeps its value until the slider
+/// is moved away from that end.
+fn slider_value(p: &fastedit_dsp::ParamSpec, pos: i32, current: f32) -> f32 {
+    match p.kind {
+        ParamKind::Number { min, max, step, .. } => {
+            let n = number_steps(min, max, step);
+            let v = min + (max - min) * pos as f32 / n as f32;
+            let (_, cur_pos) = slider_place(p, current);
+            if cur_pos == pos { current } else { v }
+        }
+        ParamKind::Choice(_) | ParamKind::Toggle => pos as f32,
+    }
+}
+
+/// Setting `p` moved one step in `dir` (±1) from `v`, within its normal
+/// range (choices and checkboxes: the next option, or on/off).
+fn step_value(p: &fastedit_dsp::ParamSpec, v: f32, dir: f32) -> f32 {
+    match p.kind {
+        ParamKind::Number { min, max, step, .. } => {
+            let s = step.max(1e-6);
+            // Onto the step grid, then one step.
+            let snapped = ((v - min) / s).round() * s + min;
+            let next = if (snapped - v).abs() > s * 1e-3 && (snapped - v).signum() == dir { snapped } else { snapped + dir * s };
+            next.clamp(min.min(v), max.max(v))
+        }
+        ParamKind::Choice(opts) => (v.round() + dir).clamp(0.0, (opts.len() as f32 - 1.0).max(0.0)),
+        ParamKind::Toggle => if dir > 0.0 { 1.0 } else { 0.0 },
+    }
+}
+
 /// Select the item reading `text` in a (sorted) list.
 fn select_text(list: ListBox, text: &str) {
     if let Some(i) = (0..list.get_count()).find(|&i| list.get_string(i).as_deref() == Some(text)) {
@@ -132,7 +230,7 @@ fn selected_entry(list: ListBox, entries: &[(String, PresetEntry)]) -> Option<Pr
 }
 
 /// Ask for a new preset's name. None if cancelled.
-fn ask_preset_name(parent: &Dialog) -> Option<String> {
+pub(crate) fn ask_preset_name(parent: &Dialog) -> Option<String> {
     let form = Form::new(parent, "Add Preset");
     let name = form.text("Preset name", "");
     form.finish_layout(&[]);
@@ -277,7 +375,7 @@ pub fn run_generator(g: &'static dyn Effect) {
 }
 
 fn apply(effect: &'static dyn Effect, values: &[f32], audio: &Audio, range: Range<usize>) {
-    LAST_APPLIED.with(|l| *l.borrow_mut() = Some((effect, values.to_vec())));
+    LAST_APPLIED.with(|l| *l.borrow_mut() = Some(LastEffect::Builtin(effect, values.to_vec())));
     let name = effect.plain_name();
     let result = {
         let (values, audio) = (values.to_vec(), audio.clone());
@@ -336,12 +434,19 @@ fn show(
         (list, add, remove)
     };
     let early_presets = presets_first.then(make_presets);
+    // The settings as a list ("Delay: 120 ms"), with a slider for the one
+    // selected and, under it, that setting's own field (number, choice or
+    // checkbox) for exact values. Left and Right in the list change the
+    // selected setting too.
+    let param_list = (!specs.is_empty()).then(|| form.list("Settings", &[]));
+    let slider = param_list.map(|_| form.slider("Value", 0, 100, 0));
+    let slider_label = param_list.and_then(|_| form.last_label());
     let mut labels: Vec<Option<StaticText>> = Vec::new();
     let controls: Vec<Control> = specs
         .iter()
         .zip(&initial)
         .map(|(p, &v)| {
-            let label = if p.unit.is_empty() { p.name.to_string() } else { format!("{} ({})", p.name, p.unit) };
+            let label = param_label(p);
             match p.kind {
                 ParamKind::Number { min, max, step, digits } => Control::Number(form.number_limited(
                     &label,
@@ -380,33 +485,139 @@ fn show(
     let reset_btn = Button::builder(&form.dlg).with_label("&Reset").build();
     form.finish_layout(&[preview_btn, stop_btn, reset_btn]);
 
-    // Show only the controls that apply to the current values (e.g. Time's
-    // Semitones only in Rate mode). Hidden controls are skipped by Tab.
-    let shown: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(vec![true; specs.len()]));
-    let apply_visibility = {
-        let (controls, labels, shown) = (controls.clone(), labels.clone(), shown.clone());
+    // The Settings list holds the settings that apply to the current values
+    // (e.g. Time's Semitones only in Rate mode); `rows` maps list rows to
+    // parameters. Only the selected setting's own field is shown under the
+    // slider; the rest are hidden (and skipped by Tab).
+    let rows: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+    let current: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+    let editor_shown: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+    let show_editor = {
+        let (controls, labels, editor_shown) = (controls.clone(), labels.clone(), editor_shown.clone());
         let form_dlg = form.dlg;
+        move |i: usize| {
+            if editor_shown.get() == Some(i) {
+                return;
+            }
+            for (j, c) in controls.iter().enumerate() {
+                c.show(j == i);
+                if let Some(l) = &labels[j] {
+                    l.show(j == i);
+                }
+            }
+            editor_shown.set(Some(i));
+            form_dlg.layout();
+        }
+    };
+    // Point the slider at setting `i` (range, position, name).
+    let sync_slider = move |i: usize, v: f32| {
+        let (Some(s), Some(spec)) = (slider, specs.get(i)) else { return };
+        let (max, pos) = slider_place(spec, v);
+        if s.max() != max {
+            s.set_range(0, max);
+        }
+        if s.value() != pos {
+            s.set_value(pos);
+        }
+        let name = param_label(spec);
+        s.set_accessibility_label(&name);
+        // The slider reports the value in words ("120 ms") instead of its
+        // thumb position, as FastRoute's sliders do, so the screen reader
+        // reads one value, the right one.
+        s.set_accessibility_value(&value_text(spec, v));
+        if let Some(l) = &slider_label {
+            l.set_label(&format!("{name}:"));
+        }
+    };
+    let apply_visibility = {
+        let (rows, current, show_editor) = (rows.clone(), current.clone(), show_editor.clone());
         move |vals: &[f32]| {
-            let mut changed = false;
-            let mut shown = shown.borrow_mut();
-            for (i, spec) in specs.iter().enumerate() {
-                let Some(f) = spec.visible else { continue };
-                let on = f(vals);
-                if shown[i] != on {
-                    shown[i] = on;
-                    changed = true;
-                    controls[i].show(on);
-                    if let Some(l) = &labels[i] {
-                        l.show(on);
+            let Some(list) = param_list else { return };
+            let visible: Vec<usize> =
+                (0..specs.len()).filter(|&i| specs[i].visible.is_none_or(|f| f(vals))).collect();
+            let texts: Vec<String> = visible.iter().map(|&i| param_text(&specs[i], vals[i])).collect();
+            if *rows.borrow() != visible {
+                // Which settings apply changed: refill, keeping the place.
+                let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                list.set_items(&refs);
+                let cur = current.get();
+                let row = visible.iter().position(|&i| i == cur).unwrap_or(0);
+                if let Some(&i) = visible.get(row) {
+                    current.set(i);
+                    list.set_selection(row as u32, true);
+                }
+                *rows.borrow_mut() = visible;
+            } else {
+                for (row, t) in texts.iter().enumerate() {
+                    if list.get_string(row as u32).as_deref() != Some(t.as_str()) {
+                        list.set_string(row as u32, t);
                     }
                 }
             }
-            if changed {
-                form_dlg.layout();
-            }
+            let i = current.get();
+            show_editor(i);
+            sync_slider(i, vals[i]);
         }
     };
     apply_visibility(&initial);
+    if let (Some(list), Some(s)) = (param_list, slider) {
+        // Moving through the settings brings up that one's field and slider.
+        {
+            let (rows, current, apply_visibility, read) =
+                (rows.clone(), current.clone(), apply_visibility.clone(), {
+                    let controls = controls.clone();
+                    move || controls.iter().zip(specs).map(|(c, p)| p.clamp(c.value())).collect::<Vec<f32>>()
+                });
+            list.on_selection_changed(move |_| {
+                let Some(row) = list.get_selection() else { return };
+                if let Some(&i) = rows.borrow().get(row as usize) {
+                    current.set(i);
+                }
+                apply_visibility(&read());
+            });
+        }
+        // The slider sets the selected setting. Its accessible value is
+        // rewritten here, while the slider is still handling the key, so when
+        // the screen reader asks for the new value it gets "130 ms" rather
+        // than the thumb position: one value read, no extra speech.
+        {
+            let (controls, current) = (controls.clone(), current.clone());
+            s.on_slider(move |_| {
+                let i = current.get();
+                let (Some(spec), Some(c)) = (specs.get(i), controls.get(i)) else { return };
+                let v = slider_value(spec, s.value(), spec.clamp(c.value()));
+                c.set(v);
+                s.set_accessibility_value(&value_text(spec, spec.clamp(c.value())));
+            });
+        }
+        // Left and Right in the list change the selected setting by a step.
+        {
+            let (controls, current) = (controls.clone(), current.clone());
+            list.on_key_down(move |e: WindowEventData| {
+                let WindowEventData::Keyboard(k) = &e else {
+                    e.skip(true);
+                    return;
+                };
+                let dir = match k.get_key_code().unwrap_or(0) {
+                    WXK_LEFT => -1.0,
+                    WXK_RIGHT => 1.0,
+                    _ => 0.0,
+                };
+                if dir == 0.0 || k.control_down() || k.alt_down() || k.shift_down() {
+                    e.skip(true);
+                    return;
+                }
+                let i = current.get();
+                if let (Some(spec), Some(c)) = (specs.get(i), controls.get(i)) {
+                    let v = step_value(spec, spec.clamp(c.value()), dir);
+                    c.set(v);
+                    let said = value_text(spec, spec.clamp(c.value()));
+                    with(|st| st.say(&said));
+                }
+                e.skip(false);
+            });
+        }
+    }
 
     // Whole-selection effects (Time, Pitch, Reverse) can't run live: preview
     // renders the start of the selection and plays that, and re-renders a
@@ -725,9 +936,10 @@ fn show(
 
     // Focus starts on whatever comes first: the Presets list if Settings
     // put it first, otherwise the first setting.
-    match (presets_first, preset_choice, controls.first()) {
-        (true, Some(list), _) => list.set_focus(),
-        (_, _, Some(first)) => first.focus(),
+    match (presets_first, preset_choice, param_list, controls.first()) {
+        (true, Some(list), _, _) => list.set_focus(),
+        (_, _, Some(list), _) => list.set_focus(),
+        (_, _, _, Some(first)) => first.focus(),
         _ => {}
     }
     let ok = form.show();
@@ -758,4 +970,53 @@ fn show(
         GenChoice { seconds, placement }
     });
     Some((vals, generator))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fastedit_dsp::ParamSpec;
+
+    const DELAY: ParamSpec = ParamSpec::number("delay", "Delay", "ms", 0.0, 2000.0, 120.0, 10.0, 0).limits(0.0, 10_000.0);
+    const GAIN: ParamSpec = ParamSpec::number("gain", "Gain", "dB", -60.0, 12.0, 0.0, 0.5, 1);
+    const MODE: ParamSpec = ParamSpec::choice("mode", "Mode", &["Rate", "Windowed", "Signalsmith"], 0);
+    const ON: ParamSpec = ParamSpec::toggle("on", "Stereo", true);
+
+    #[test]
+    fn rows_and_values_read_well() {
+        assert_eq!(param_text(&DELAY, 120.0), "Delay: 120 ms");
+        assert_eq!(param_text(&GAIN, -6.5), "Gain: -6.5 dB");
+        assert_eq!(param_text(&GAIN, 0.0), "Gain: 0 dB");
+        assert_eq!(param_text(&MODE, 1.0), "Mode: Windowed");
+        assert_eq!(param_text(&ON, 1.0), "Stereo: on");
+        assert_eq!(param_label(&DELAY), "Delay (ms)");
+    }
+
+    #[test]
+    fn slider_moves_one_step_per_position() {
+        // 0..2000 ms in 10 ms steps: 200 positions.
+        assert_eq!(slider_place(&DELAY, 120.0), (200, 12));
+        assert_eq!(slider_value(&DELAY, 13, 120.0), 130.0);
+        // -60..12 dB in 0.5 dB steps: 144 positions; -6 dB is position 108.
+        assert_eq!(slider_place(&GAIN, -6.0), (144, 108));
+        assert_eq!(slider_value(&GAIN, 109, -6.0), -5.5);
+        // A typed value past the normal range sits at the end and keeps its
+        // value until the slider moves.
+        assert_eq!(slider_place(&DELAY, 5000.0), (200, 200));
+        assert_eq!(slider_value(&DELAY, 200, 5000.0), 5000.0);
+        assert_eq!(slider_value(&DELAY, 199, 5000.0), 1990.0);
+        assert_eq!(slider_place(&MODE, 2.0), (2, 2));
+        assert_eq!(slider_place(&ON, 0.0), (1, 0));
+    }
+
+    #[test]
+    fn left_and_right_step_within_the_normal_range() {
+        assert_eq!(step_value(&DELAY, 120.0, 1.0), 130.0);
+        assert_eq!(step_value(&DELAY, 125.0, 1.0), 130.0, "off-grid snaps to the next step");
+        assert_eq!(step_value(&DELAY, 125.0, -1.0), 120.0);
+        assert_eq!(step_value(&DELAY, 2000.0, 1.0), 2000.0, "stops at the end");
+        assert_eq!(step_value(&MODE, 2.0, 1.0), 2.0);
+        assert_eq!(step_value(&MODE, 2.0, -1.0), 1.0);
+        assert_eq!(step_value(&ON, 1.0, -1.0), 0.0);
+    }
 }
