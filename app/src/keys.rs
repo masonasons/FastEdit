@@ -198,6 +198,18 @@ pub fn command(id: i32) {
         ids::ZOOM_OUT => {
             with(|s| s.zoom(false));
         }
+        ids::ZOOM_SET_BASE..=ids::ZOOM_SET_LAST => {
+            let i = (id - ids::ZOOM_SET_BASE) as usize;
+            if i < fastedit_core::time::ZOOM_LEVELS.len() {
+                with(|s| s.set_zoom(i, None));
+            }
+        }
+        ids::ZOOM_CUSTOM => dialogs::custom_zoom(),
+        ids::KEY_CMD_BASE..=ids::KEY_CMD_LAST => {
+            if let Some((_, a)) = crate::keymap::key_commands().get((id - ids::KEY_CMD_BASE) as usize) {
+                run_key_action(*a, 0);
+            }
+        }
         ids::SPEAK_POSITION..=ids::SPEAK_PEAK => {
             with(|s| s.speak_info((id - ids::SPEAK_POSITION + 1) as u8));
         }

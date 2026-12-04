@@ -442,6 +442,31 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
     ]
 }
 
+/// Commands that are keys rather than menu items (`Action::Key`), each of
+/// which also gets a menu item at `ids::KEY_CMD_BASE` + its index here.
+/// Hold-to-scan is left out: it ends when its key comes up, which a menu
+/// can't do.
+pub fn key_commands() -> Vec<(&'static str, KeyAction)> {
+    fixed()
+        .into_iter()
+        .filter_map(|(id, _, _, a)| match a {
+            Action::Key(KeyAction::ScanBack | KeyAction::ScanForward) => None,
+            Action::Key(k) => Some((id, k)),
+            Action::Menu(_) => None,
+        })
+        .collect()
+}
+
+/// The menu item that runs command `c`, if any.
+pub fn menu_id(c: &Command) -> Option<Id> {
+    match c.action {
+        Action::Menu(id) => Some(id),
+        Action::Key(_) => {
+            key_commands().iter().position(|(id, _)| *id == c.id).map(|i| ids::KEY_CMD_BASE + i as Id)
+        }
+    }
+}
+
 /// Every command: the fixed ones, then each effect ("effect:<id>"), each
 /// generator ("tool:<id>"), text to speech ("tts") and DTMF tones ("dtmf").
 pub fn commands() -> Vec<Command> {
@@ -449,6 +474,21 @@ pub fn commands() -> Vec<Command> {
         .into_iter()
         .map(|(id, name, category, action)| Command { id: id.into(), name: name.into(), category, action })
         .collect();
+    // View > Zoom Step: one command per level, and a custom step.
+    for (i, step) in fastedit_core::time::ZOOM_LEVELS.iter().enumerate() {
+        v.push(Command {
+            id: format!("zoom_set_{}", fastedit_core::time::step_key(*step)),
+            name: format!("Set the zoom step to {}", fastedit_core::time::describe_step(*step)),
+            category: "Navigation",
+            action: Action::Menu(ids::ZOOM_SET_BASE + i as i32),
+        });
+    }
+    v.push(Command {
+        id: "zoom_custom".into(),
+        name: "Set a custom zoom step".into(),
+        category: "Navigation",
+        action: Action::Menu(ids::ZOOM_CUSTOM),
+    });
     for (i, e) in fastedit_dsp::registry().iter().enumerate() {
         v.push(Command {
             id: format!("effect:{}", e.id()),

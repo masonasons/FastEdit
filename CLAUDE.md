@@ -582,6 +582,30 @@ directly; program-change params hidden). Pinned `clack-host`/
   shift the selection, S or / toggles it, Num5 other end, F3/Shift+F3
   varispeed, K pause, Ctrl+Shift+K pre-roll. Selection maths lives in
   `Document` (`extend_selection` etc.) with unit tests.
+- The Keyboard Shortcuts dialog has a Search field (`keymap_dialog::matches`,
+  tested: every word in the name, category or shortcut text; a whole
+  shortcut like "Ctrl+S" matches only the commands it runs) and "Find by
+  Pressing a Key" (the capture prompt, then says who uses it). The tree is
+  refilled (`CommandTree::fill`) with the matches, branches opened.
+- **Every command is in a menu.** Commands that are keys
+  (`Action::Key`) get items at `ids::KEY_CMD_BASE` + their index in
+  `keymap::key_commands()` (hold-to-scan left out), placed by
+  `state::KEY_MENUS` (Edit > Paste Variants / Adjust Selection / Nudge
+  Markers, Control > Play / Varispeed / Move; a test checks each is there
+  once); `keymap::menu_id` maps any command to its item so the labels show
+  keys.
+- View > Set Zoom Step: a check item per `ZOOM_LEVELS` entry
+  (`ZOOM_SET_BASE + i`, commands `zoom_set_<step_key>`) and Custom
+  (`dialogs::custom_zoom`: milliseconds or samples; `App::custom_zoom`,
+  read through `App::zoom_step()`, never `ZOOM_LEVELS[zoom]`; zooming in or
+  out from it goes to `time::level_beside`, tested).
+- Settings > Behavior varispeed: slowest / fastest (percent) and step in
+  semitones or percent (`state::next_speed`, tested; defaults are the old
+  1 semitone, 25–400%). Settings > Editing: open / save folders and
+  "Start in the folder last opened from or saved to" (on by default;
+  `settings::start_dir`, tested; `last_open_folder`/`last_save_folder` in
+  settings.ini, kept across the Settings dialog). Save As suggests the
+  sound's own name, and its folder when nothing else applies.
 - Number-pad navigation keys (Num Lock off) are normalised to the ordinary
   keys (`keymap::normalize_key`); number-pad 5 "Begin" acts as Num5.
 - Saved `keys.ini` files list every command that existed when saved; on load,

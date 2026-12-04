@@ -51,6 +51,9 @@ pub struct App {
     /// Keyboard shortcuts (Options > Keyboard Shortcuts).
     pub keymap: crate::keymap::Keymap,
     pub zoom: usize,
+    /// A zoom step typed in View > Set Zoom Step > Custom, used instead of the
+    /// level `zoom` until a level is chosen again.
+    pub custom_zoom: Option<time::Step>,
     pub clipboard: Option<Audio>,
     scan: Option<Scan>,
     /// Set while playing in a selection mode (Selection, Loop Selection):
@@ -147,6 +150,7 @@ pub fn build_ui(frame: Frame) {
         engine: engine.ok(),
         speech,
         zoom: settings.default_zoom,
+        custom_zoom: None,
         clipboard: None,
         scan: None,
         play_sel: None,
@@ -204,6 +208,7 @@ pub fn build_ui(frame: Frame) {
     with(|s| {
         s.refresh();
         s.update_play_labels();
+        s.update_zoom_menu();
         s.panel.set_focus();
         let mut msg = String::from("FastEdit ready. Press Control O to open a file, F1 for keys.");
         if let Some(err) = engine_error {
@@ -303,6 +308,12 @@ fn build_menus() -> MenuBar {
         .append_item(ids::LOOP_REMOVE, &l(ids::LOOP_REMOVE, "&Remove"), "Remove the loop points")
         .build();
     edit.append_submenu(loops, "L&oop Points", "Loop points saved in WAV and FLAC files");
+    // Commands that are otherwise only keys, so the menus show everything.
+    for (menu, title, cmds) in KEY_MENUS {
+        if *menu == "edit" {
+            edit.append_submenu(key_submenu(cmds), title, "");
+        }
+    }
     let control = Menu::builder()
         // Play labels are filled in from Settings by `update_play_labels`.
         .append_item(ids::PLAY1, &l(ids::PLAY1, "Play &1"), "Play button 1; set what it does in Settings")
@@ -319,6 +330,11 @@ fn build_menus() -> MenuBar {
             "While stopped, moving plays a short piece or scrubs (set in Settings)",
         )
         .build();
+    for (menu, title, cmds) in KEY_MENUS {
+        if *menu == "control" {
+            control.append_submenu(key_submenu(cmds), title, "");
+        }
+    }
     let view = Menu::builder()
         .append_item(ids::ZOOM_IN, &l(ids::ZOOM_IN, "Zoom &In"), "Smaller seek steps")
         .append_item(ids::ZOOM_OUT, &l(ids::ZOOM_OUT, "Zoom &Out"), "Larger seek steps")
@@ -330,6 +346,21 @@ fn build_menus() -> MenuBar {
         .append_item(ids::SPEAK_INFO, &l(ids::SPEAK_INFO, "Speak Sound &Information"), "")
         .append_item(ids::SPEAK_PEAK, &l(ids::SPEAK_PEAK, "Speak Selection Pea&k Level"), "")
         .build();
+    // Each zoom level as a check item (the current one checked), and a
+    // custom step, right after Zoom In / Zoom Out.
+    let zoom_steps = Menu::builder().build();
+    for (i, step) in ZOOM_LEVELS.iter().enumerate() {
+        let id = ids::ZOOM_SET_BASE + i as Id;
+        zoom_steps.append(id, &l(id, &time::describe_step(*step)), "", ItemKind::Check);
+    }
+    zoom_steps.append_separator();
+    zoom_steps.append(
+        ids::ZOOM_CUSTOM,
+        &l(ids::ZOOM_CUSTOM, "&Custom..."),
+        "Type a zoom step in milliseconds or samples",
+        ItemKind::Check,
+    );
+    view.insert_submenu(2, zoom_steps, "Set &Zoom Step", "Move by an exact step");
 
     let effects = crate::effects_menu::build();
 
@@ -383,6 +414,116 @@ fn build_menus() -> MenuBar {
 
 const NO_SOUNDS_LABEL: &str = "No sounds open";
 
+/// Where the commands that are otherwise only keys go in the menus:
+/// (menu, submenu title, command ids). Every one of
+/// `keymap::key_commands()` is here once (tested).
+const KEY_MENUS: &[(&str, &str, &[&str])] = &[
+    (
+        "edit",
+        "Paste &Variants",
+        &["paste_at_beginning", "paste_at_end", "paste_at_finish", "overwrite", "replace"],
+    ),
+    (
+        "edit",
+        "Ad&just Selection",
+        &[
+            "select_to_start",
+            "select_to_end",
+            "extend_back",
+            "extend_forward",
+            "extend_back_big",
+            "extend_forward_big",
+            "extend_back_far",
+            "extend_forward_far",
+            "extend_sample_back",
+            "extend_sample_forward",
+            "extend10_back",
+            "extend10_forward",
+            "sel_halve",
+            "sel_double",
+            "sel_shift_back",
+            "sel_shift_forward",
+            "select_toggle",
+            "store_selection",
+            "recall_selection",
+        ],
+    ),
+    (
+        "edit",
+        "Nud&ge Markers",
+        &[
+            "nudge_start_back",
+            "nudge_start_forward",
+            "nudge_start_back_page",
+            "nudge_start_forward_page",
+            "nudge_end_back",
+            "nudge_end_forward",
+            "nudge_end_back_page",
+            "nudge_end_forward_page",
+            "start_to_beginning",
+            "start_to_finish",
+            "finish_to_start",
+            "finish_to_end",
+        ],
+    ),
+    (
+        "control",
+        "Pla&y",
+        &[
+            "play_sel",
+            "play_cursor",
+            "play_all",
+            "play_loop",
+            "play_pause",
+            "play_stop",
+            "play_toggle1",
+            "play_toggle2",
+            "play_toggle3",
+            "play_preroll",
+            "play_to_start",
+            "play_to_finish",
+            "play_from_finish",
+        ],
+    ),
+    ("control", "&Varispeed", &["speed_up", "speed_down", "normal_play"]),
+    (
+        "control",
+        "&Move",
+        &[
+            "seek_back",
+            "seek_forward",
+            "seek_back_big",
+            "seek_forward_big",
+            "seek_back_far",
+            "seek_forward_far",
+            "sample_back",
+            "sample_forward",
+            "samples10_back",
+            "samples10_forward",
+            "cursor_home",
+            "cursor_end",
+            "cursor_sel_start",
+            "cursor_sel_end",
+            "cursor_sel_other",
+        ],
+    ),
+];
+
+/// A submenu of key commands (by id), each at its `KEY_CMD_BASE` id.
+fn key_submenu(cmds: &[&str]) -> Menu {
+    let menu = Menu::builder().build();
+    let keys = crate::keymap::key_commands();
+    let all = crate::keymap::commands();
+    for id in cmds {
+        let (Some(i), Some(c)) = (keys.iter().position(|(k, _)| k == id), all.iter().find(|c| c.id == *id)) else {
+            continue;
+        };
+        let mid = ids::KEY_CMD_BASE + i as Id;
+        menu.append(mid, &menu_label(mid, &c.name), "", ItemKind::Normal);
+    }
+    menu
+}
+
 /// The open-sounds menu. On macOS wxWidgets takes a menu titled "Window" as
 /// the system Window menu: every time the menu bar is installed (e.g. when
 /// a dialog closes) it empties it and fills in Minimize, Zoom and the
@@ -419,10 +560,7 @@ impl App {
     fn menu_keys(&self) -> Vec<(Id, String)> {
         crate::keymap::commands()
             .into_iter()
-            .filter_map(|c| match c.action {
-                crate::keymap::Action::Menu(id) => Some((id, self.keymap.keys_text(&c.id))),
-                _ => None,
-            })
+            .filter_map(|c| crate::keymap::menu_id(&c).map(|id| (id, self.keymap.keys_text(&c.id))))
             .collect()
     }
 
@@ -475,6 +613,18 @@ fn with_keys(by_menu: &[(Id, String)], id: Id, base: &str) -> String {
     if keys.is_empty() { base.to_string() } else { format!("{base} ({keys})") }
 }
 
+/// Varispeed's next speed from `v`, a step up or down: `step` semitones
+/// (multiplying) or, with `percent`, `step` percent of normal speed
+/// (adding); kept within `min..=max` (fractions of normal speed). Lands on
+/// exactly normal speed when it passes within a hair of it.
+fn next_speed(v: f64, up: bool, step: f64, percent: bool, min: f64, max: f64) -> f64 {
+    let dir = if up { 1.0 } else { -1.0 };
+    let next = if percent { v + dir * step / 100.0 } else { v * 2f64.powf(dir * step / 12.0) };
+    let (lo, hi) = (min.clamp(0.01, 1.0), max.max(1.0));
+    let next = next.clamp(lo, hi);
+    if (next - 1.0).abs() < 1e-6 { 1.0 } else { next }
+}
+
 /// Scrubbing from `from` to `to` in about `dur` frames of listening: where
 /// to start playing and how fast (backwards when `to < from`). Faster for
 /// longer moves, up to 16 times; never slower than normal. A move too long
@@ -490,8 +640,42 @@ fn scrub_plan(from: usize, to: usize, dur: f64) -> Option<(usize, f64)> {
 }
 
 #[cfg(test)]
+mod menu_tests {
+    use super::KEY_MENUS;
+
+    #[test]
+    fn every_key_command_is_in_a_menu_once() {
+        let listed: Vec<&str> = KEY_MENUS.iter().flat_map(|(_, _, c)| c.iter().copied()).collect();
+        for (id, _) in crate::keymap::key_commands() {
+            assert_eq!(listed.iter().filter(|x| **x == id).count(), 1, "{id} should be in the menus once");
+        }
+        let keys: Vec<&str> = crate::keymap::key_commands().into_iter().map(|(id, _)| id).collect();
+        for id in &listed {
+            assert!(keys.contains(id), "{id} isn't a key command");
+        }
+        assert!(keys.len() <= (crate::ids::KEY_CMD_LAST - crate::ids::KEY_CMD_BASE + 1) as usize);
+        assert!(fastedit_core::time::ZOOM_LEVELS.len() <= (crate::ids::ZOOM_SET_LAST - crate::ids::ZOOM_SET_BASE + 1) as usize);
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::scrub_plan;
+    use super::{next_speed, scrub_plan};
+
+    #[test]
+    fn varispeed_steps_and_limits() {
+        // A semitone up and back down returns to normal exactly.
+        let up = next_speed(1.0, true, 1.0, false, 0.25, 4.0);
+        assert!((up - 1.059_463).abs() < 1e-5, "{up}");
+        assert_eq!(next_speed(up, false, 1.0, false, 0.25, 4.0), 1.0);
+        // Percent steps add.
+        assert!((next_speed(1.0, true, 10.0, true, 0.25, 4.0) - 1.1).abs() < 1e-9);
+        assert!((next_speed(0.3, false, 10.0, true, 0.25, 4.0) - 0.25).abs() < 1e-9, "stops at the slowest");
+        assert_eq!(next_speed(1.9, true, 50.0, true, 0.5, 2.0), 2.0, "stops at the fastest");
+        // Twelve semitones double it, capped by the fastest.
+        assert!((next_speed(1.0, true, 12.0, false, 0.25, 4.0) - 2.0).abs() < 1e-9);
+        assert_eq!(next_speed(3.0, true, 12.0, false, 0.25, 4.0), 4.0);
+    }
 
     #[test]
     fn scrub_covers_the_move_in_about_the_set_time() {
@@ -568,7 +752,7 @@ impl App {
     /// The time format in use now ("Follow the zoom step" resolved against
     /// the current zoom).
     pub fn time_format(&self) -> time::TimeFormat {
-        self.settings.time_format.for_step(ZOOM_LEVELS[self.zoom])
+        self.settings.time_format.for_step(self.zoom_step())
     }
 
     /// The transport's state. The audio heard after moving while stopped
@@ -915,7 +1099,7 @@ impl App {
         let Some(doc) = &self.doc else {
             self.frame.set_status_text("No sound", 0);
             self.frame.set_status_text("", 1);
-            self.frame.set_status_text(&format!("Zoom {}", time::describe_step(ZOOM_LEVELS[self.zoom])), 2);
+            self.frame.set_status_text(&format!("Zoom {}", time::describe_step(self.zoom_step())), 2);
             return;
         };
         let sel = doc.selection();
@@ -925,7 +1109,7 @@ impl App {
         if !doc.all_channels() {
             s1 = format!("{s1}, {}", doc.channel_mask().describe(doc.channels()));
         }
-        let s2 = format!("Zoom {}", time::describe_step(ZOOM_LEVELS[self.zoom]));
+        let s2 = format!("Zoom {}", time::describe_step(self.zoom_step()));
         self.frame.set_status_text(&s0, 0);
         self.frame.set_status_text(&s1, 1);
         self.frame.set_status_text(&s2, 2);
@@ -1164,14 +1348,14 @@ impl App {
         if !self.need_doc() {
             return;
         }
-        let step = ZOOM_LEVELS[self.zoom].frames(self.rate()) as isize;
+        let step = self.zoom_step().frames(self.rate()) as isize;
         let target = (self.here() as isize + steps * step).max(0) as usize;
         let quiet = !self.settings.speak_while_seeking;
         self.move_to_quiet(target, quiet);
     }
 
     fn step_frames(&self) -> isize {
-        ZOOM_LEVELS[self.zoom].frames(self.rate()) as isize
+        self.zoom_step().frames(self.rate()) as isize
     }
 
     /// Move by `steps` zoom steps (Page Up/Down use 10 or 100).
@@ -1345,14 +1529,19 @@ impl App {
         self.move_to(to);
     }
 
-    /// Varispeed (F3 / Shift+F3): playback a semitone faster or slower,
-    /// pitched like tape. K returns to normal speed.
+    /// Varispeed (F3 / Shift+F3): playback a step faster or slower (a
+    /// semitone by default), pitched like tape, within the limits set in
+    /// Settings > Behavior. K returns to normal speed.
     pub fn change_speed(&mut self, up: bool) {
-        let factor = 2f64.powf(if up { 1.0 } else { -1.0 } / 12.0);
-        let mut v = (self.play_speed * factor).clamp(0.25, 4.0);
-        if (v - 1.0).abs() < 1e-6 {
-            v = 1.0;
-        }
+        let s = &self.settings;
+        let v = next_speed(
+            self.play_speed,
+            up,
+            s.speed_step,
+            s.speed_step_unit == crate::settings::SpeedUnit::Percent,
+            s.speed_min_pct / 100.0,
+            s.speed_max_pct / 100.0,
+        );
         self.play_speed = v;
         if self.is_playing() && self.scan.is_none() {
             if let Some(en) = self.engine.as_mut() {
@@ -1570,12 +1759,57 @@ impl App {
         self.speech.speak(&msg, Priority::Interrupt);
     }
 
+    /// Note the folder a file was opened from (`save` false) or saved to,
+    /// for the next Open / Save As (when Settings say to remember).
+    pub fn remember_folder(&mut self, save: bool, folder: PathBuf) {
+        if !self.settings.remember_dirs {
+            return;
+        }
+        let slot = if save { &mut self.settings.last_save_dir } else { &mut self.settings.last_open_dir };
+        if slot.as_ref() != Some(&folder) {
+            *slot = Some(folder);
+            let _ = self.settings.save();
+        }
+    }
+
+    /// The step moves and nudges go by: the custom one, or the zoom level.
+    pub fn zoom_step(&self) -> time::Step {
+        self.custom_zoom.unwrap_or(ZOOM_LEVELS[self.zoom.min(ZOOM_LEVELS.len() - 1)])
+    }
+
     pub fn zoom(&mut self, finer: bool) {
-        let z = if finer { self.zoom.saturating_sub(1) } else { (self.zoom + 1).min(ZOOM_LEVELS.len() - 1) };
-        self.zoom = z;
-        let t = time::describe_step(ZOOM_LEVELS[z]);
+        let z = match self.custom_zoom.take() {
+            // From a custom step: the level next to it.
+            Some(step) => time::level_beside(step, self.rate(), finer),
+            None if finer => self.zoom.saturating_sub(1),
+            None => (self.zoom + 1).min(ZOOM_LEVELS.len() - 1),
+        };
+        self.set_zoom(z, None);
+    }
+
+    /// Zoom to level `level`, or to `custom` if given; say it and show it
+    /// (View > Set Zoom Step).
+    pub fn set_zoom(&mut self, level: usize, custom: Option<time::Step>) {
+        self.zoom = level.min(ZOOM_LEVELS.len() - 1);
+        self.custom_zoom = custom;
+        let t = time::describe_step(self.zoom_step());
         self.say(&t);
+        self.update_zoom_menu();
         self.update_status();
+    }
+
+    /// Check the current level in View > Set Zoom Step (none for a custom step).
+    pub fn update_zoom_menu(&self) {
+        let Some(bar) = self.frame.get_menu_bar() else { return };
+        for i in 0..ZOOM_LEVELS.len() {
+            let id = ids::ZOOM_SET_BASE + i as Id;
+            if bar.find_item(id).is_some() {
+                bar.check_item(id, self.custom_zoom.is_none() && i == self.zoom);
+            }
+        }
+        if bar.find_item(ids::ZOOM_CUSTOM).is_some() {
+            bar.check_item(ids::ZOOM_CUSTOM, self.custom_zoom.is_some());
+        }
     }
 
     pub fn mark_start(&mut self) {
@@ -1614,7 +1848,7 @@ impl App {
         if !self.need_doc() {
             return;
         }
-        let step = ZOOM_LEVELS[self.zoom].frames(self.rate()) as isize;
+        let step = self.zoom_step().frames(self.rate()) as isize;
         let d = self.doc.as_mut().unwrap();
         let sel = d.selection();
         let f = (sel.start as isize + steps * step).clamp(0, sel.end as isize) as usize;
@@ -1633,7 +1867,7 @@ impl App {
         if !self.need_doc() {
             return;
         }
-        let step = ZOOM_LEVELS[self.zoom].frames(self.rate()) as isize;
+        let step = self.zoom_step().frames(self.rate()) as isize;
         let d = self.doc.as_mut().unwrap();
         let sel = d.selection();
         let f = (sel.end as isize + steps * step).clamp(sel.start as isize, d.len() as isize) as usize;
@@ -1894,9 +2128,16 @@ pub fn confirm_discard_all() -> bool {
 /// File > Open (Ctrl+O): pick one or more files; each opens as a new sound
 /// alongside the open ones.
 pub fn open_file() {
-    let Some(frame) = with(|s| s.frame) else { return };
+    let Some((frame, start)) = with(|s| {
+        let st = &s.settings;
+        (s.frame, crate::settings::start_dir(st.remember_dirs, st.last_open_dir.as_deref(), st.open_dir.as_deref()))
+    }) else {
+        return;
+    };
+    let dir = start.map(|d| d.display().to_string()).unwrap_or_default();
     let dlg = FileDialog::builder(&frame)
         .with_message("Open sound")
+        .with_default_dir(&dir)
         .with_wildcard(io::OPEN_WILDCARD)
         .with_style(FileDialogStyle::Open | FileDialogStyle::FileMustExist | FileDialogStyle::Multiple)
         .build();
@@ -1904,6 +2145,10 @@ pub fn open_file() {
         return;
     }
     let paths: Vec<PathBuf> = dlg.get_paths().into_iter().map(PathBuf::from).collect();
+    if let Some(folder) = paths.first().and_then(|p| p.parent()) {
+        let folder = folder.to_path_buf();
+        with(|s| s.remember_folder(false, folder));
+    }
     open_paths(paths);
 }
 
@@ -2081,8 +2326,26 @@ fn ask_save_path(frame: &Frame, title: &str, fmt: SaveFormat) -> Option<(PathBuf
         .map(|f| format!("{} (*.{ext})|*.{ext}", f.label(), ext = f.extension()))
         .collect::<Vec<_>>()
         .join("|");
+    // Start in the folder last saved to (if remembering), else the default
+    // save folder, else the sound's own folder; suggest its name.
+    let (start, current) = with(|s| {
+        let st = &s.settings;
+        let current = s.doc.as_ref().and_then(|d| d.path.clone());
+        let start = crate::settings::start_dir(st.remember_dirs, st.last_save_dir.as_deref(), st.save_dir.as_deref())
+            .or_else(|| current.as_ref().and_then(|p| p.parent()).map(std::path::Path::to_path_buf));
+        (start, current)
+    })
+    .unwrap_or_default();
+    let dir = start.map(|d| d.display().to_string()).unwrap_or_default();
+    let name = current
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .map(|n| format!("{}.{}", n.to_string_lossy(), fmt.extension()))
+        .unwrap_or_default();
     let dlg = FileDialog::builder(frame)
         .with_message(title)
+        .with_default_dir(&dir)
+        .with_default_file(&name)
         .with_wildcard(&wildcard)
         .with_style(FileDialogStyle::Save | FileDialogStyle::OverwritePrompt)
         .build();
@@ -2091,6 +2354,10 @@ fn ask_save_path(frame: &Frame, title: &str, fmt: SaveFormat) -> Option<(PathBuf
         return None;
     }
     let mut p = PathBuf::from(dlg.get_path()?);
+    if let Some(folder) = p.parent() {
+        let folder = folder.to_path_buf();
+        with(|s| s.remember_folder(true, folder));
+    }
     let fmt = SaveFormat::ALL.get(dlg.get_filter_index().max(0) as usize).copied().unwrap_or(fmt);
     if !fmt.same_family(&extension(&p)) {
         p.set_extension(fmt.extension());

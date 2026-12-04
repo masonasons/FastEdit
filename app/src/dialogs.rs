@@ -1030,6 +1030,40 @@ fn keys_text() -> String {
     out
 }
 
+/// View > Set Zoom Step > Custom: a step in milliseconds or samples.
+pub fn custom_zoom() {
+    let Some((f, step)) = with(|s| (s.frame, s.zoom_step())) else { return };
+    let (value, unit) = match step {
+        time::Step::Millis(ms) => (ms as f64, 0),
+        time::Step::Samples(n) => (n as f64, 1),
+    };
+    let form = Form::new(&f, "Custom Zoom Step");
+    let amount = form.number("Zoom step", 1.0, 10_000_000.0, value, 10.0, 0);
+    let units = form.choice("Unit", &["Milliseconds", "Samples"], unit);
+    form.finish_layout(&[]);
+    amount.set_focus();
+    let ok = form.show();
+    let n = amount.value().round().clamp(1.0, 10_000_000.0) as u32;
+    let samples = units.get_selection() == Some(1);
+    drop(form);
+    with(|s| {
+        if !ok {
+            // The menu item toggled its own check: put the checks back.
+            s.update_zoom_menu();
+            return;
+        }
+        let step = if samples { time::Step::Samples(n) } else { time::Step::Millis(n) };
+        match time::ZOOM_LEVELS.iter().position(|l| *l == step) {
+            // One of the levels: just that level.
+            Some(i) => s.set_zoom(i, None),
+            None => {
+                let near = time::level_beside(step, s.rate(), true);
+                s.set_zoom(near, Some(step));
+            }
+        }
+    });
+}
+
 pub fn keys_help() {
     show_text("Keyboard Commands", "Keyboard commands", &keys_text());
 }

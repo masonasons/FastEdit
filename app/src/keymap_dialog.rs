@@ -20,9 +20,10 @@ fn item_text(c: &Command, map: &Keymap) -> String {
 
 /// Commands grouped by category for the tree: categories, and the commands
 /// in each (index into `cmds`), both sorted by name.
-fn groups(cmds: &[Command]) -> Vec<(&'static str, Vec<usize>)> {
+fn groups(cmds: &[Command], keep: &[usize]) -> Vec<(&'static str, Vec<usize>)> {
     let mut out: Vec<(&'static str, Vec<usize>)> = Vec::new();
-    for (i, c) in cmds.iter().enumerate() {
+    for &i in keep {
+        let c = &cmds[i];
         match out.iter_mut().find(|(cat, _)| *cat == c.category) {
             Some((_, v)) => v.push(i),
             None => out.push((c.category, vec![i])),
@@ -35,10 +36,31 @@ fn groups(cmds: &[Command]) -> Vec<(&'static str, Vec<usize>)> {
     out
 }
 
+/// Whether command `c` matches a search: every word of `query` is in its
+/// name, its category or its shortcuts ("ctrl+shift"), or `query` is a
+/// whole shortcut ("Ctrl+S") the command has. An empty search matches all.
+fn matches(c: &Command, map: &Keymap, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let words = format!("{} {}", c.name, c.category).to_lowercase();
+    // A whole shortcut ("Ctrl+S", "F2", "Home"): the commands it runs, not
+    // every one whose keys merely start the same way (Ctrl+Shift+...).
+    if q.chars().count() > 1
+        && let Some(combo) = Combo::parse(&q)
+    {
+        return map.keys(&c.id).contains(&combo) || words.contains(&q);
+    }
+    let hay = format!("{words} {}", map.keys_text(&c.id).to_lowercase());
+    q.split_whitespace().all(|w| hay.contains(w))
+}
+
 /// The commands tree. Windows: the native tree view (wxTreeCtrl). Elsewhere
 /// wxTreeCtrl is drawn by wxWidgets itself and screen readers (Orca,
 /// VoiceOver) can't read it, so it's a wxDataViewTreeCtrl, which is GTK's
-/// own tree view on Linux and an NSOutlineView on macOS.
+/// own tree view on Linux and an NSOutlineView on macOS. It's refilled
+/// with the matches when searching.
 #[derive(Clone)]
 struct CommandTree {
     #[cfg(windows)]
@@ -47,55 +69,76 @@ struct CommandTree {
     root: Rc<TreeItemId>,
     #[cfg(not(windows))]
     tree: DataViewTreeCtrl,
-    /// Each command's item (index into `cmds`).
+    /// Each command's item (index into `cmds`); None when not shown.
     #[cfg(windows)]
-    items: Rc<Vec<Option<TreeItemId>>>,
+    items: Rc<RefCell<Vec<Option<TreeItemId>>>>,
     #[cfg(not(windows))]
-    items: Rc<Vec<Option<DataViewItem>>>,
+    items: Rc<RefCell<Vec<Option<DataViewItem>>>>,
     /// Native item ids back to command indexes.
     #[cfg(not(windows))]
-    ids: Rc<Vec<(usize, usize)>>,
+    ids: Rc<RefCell<Vec<(usize, usize)>>>,
 }
 
 impl CommandTree {
     #[cfg(windows)]
-    fn new(dlg: &Dialog, groups: &[(&'static str, Vec<usize>)], texts: &[String]) -> Self {
+    fn new(dlg: &Dialog) -> Self {
         let tree = TreeCtrl::builder(dlg)
             .with_size(Size::new(520, 300))
             .with_style(TreeCtrlStyle::HasButtons | TreeCtrlStyle::LinesAtRoot | TreeCtrlStyle::HideRoot)
             .build();
         tree.set_accessibility_label("Commands");
         let root = tree.add_root("Commands", None, None).expect("tree root");
-        let mut items: Vec<Option<TreeItemId>> = (0..texts.len()).map(|_| None).collect();
-        for (cat, cmds) in groups {
-            let branch = tree.append_item(&root, cat, None, None).expect("category branch");
-            for &i in cmds {
-                // Each command's item carries its index, which is how it's
-                // found again.
-                items[i] = tree.append_item_with_data(&branch, &texts[i], i, None, None);
-            }
-        }
-        CommandTree { tree, root: Rc::new(root), items: Rc::new(items) }
+        CommandTree { tree, root: Rc::new(root), items: Rc::new(RefCell::new(Vec::new())) }
     }
 
     #[cfg(not(windows))]
-    fn new(dlg: &Dialog, groups: &[(&'static str, Vec<usize>)], texts: &[String]) -> Self {
+    fn new(dlg: &Dialog) -> Self {
         let tree = DataViewTreeCtrl::builder(dlg).with_size(Size::new(520, 300)).build();
         tree.set_accessibility_label("Commands");
+        CommandTree { tree, items: Rc::new(RefCell::new(Vec::new())), ids: Rc::new(RefCell::new(Vec::new())) }
+    }
+
+    /// Fill the tree: a branch per category in `groups`, its commands
+    /// under it; branches open when `expand` (search results).
+    #[cfg(windows)]
+    fn fill(&self, groups: &[(&'static str, Vec<usize>)], texts: &[String], expand: bool) {
+        self.tree.delete_children(&self.root);
+        let mut items: Vec<Option<TreeItemId>> = (0..texts.len()).map(|_| None).collect();
+        for (cat, cmds) in groups {
+            let Some(branch) = self.tree.append_item(&self.root, cat, None, None) else { continue };
+            for &i in cmds {
+                // Each command's item carries its index, which is how it's
+                // found again.
+                items[i] = self.tree.append_item_with_data(&branch, &texts[i], i, None, None);
+            }
+            if expand {
+                self.tree.expand(&branch);
+            }
+        }
+        *self.items.borrow_mut() = items;
+    }
+
+    #[cfg(not(windows))]
+    fn fill(&self, groups: &[(&'static str, Vec<usize>)], texts: &[String], expand: bool) {
+        self.tree.delete_all_items();
         let top = DataViewItem::default();
         let mut items: Vec<Option<DataViewItem>> = (0..texts.len()).map(|_| None).collect();
         let mut ids = Vec::new();
         for (cat, cmds) in groups {
-            let branch = tree.append_container(&top, cat, -1, -1);
+            let branch = self.tree.append_container(&top, cat, -1, -1);
             for &i in cmds {
-                let item = tree.append_item(&branch, &texts[i], -1);
+                let item = self.tree.append_item(&branch, &texts[i], -1);
                 if let Some(id) = item.get_id::<std::ffi::c_void>() {
                     ids.push((id as usize, i));
                 }
                 items[i] = Some(item);
             }
+            if expand {
+                self.tree.expand(&branch);
+            }
         }
-        CommandTree { tree, items: Rc::new(items), ids: Rc::new(ids) }
+        *self.items.borrow_mut() = items;
+        *self.ids.borrow_mut() = ids;
     }
 
     fn add_to(&self, sizer: &BoxSizer) {
@@ -117,13 +160,23 @@ impl CommandTree {
         #[cfg(not(windows))]
         {
             let id = self.tree.get_selection()?.get_id::<std::ffi::c_void>()? as usize;
-            self.ids.iter().find(|(x, _)| *x == id).map(|(_, i)| *i)
+            self.ids.borrow().iter().find(|(x, _)| *x == id).map(|(_, i)| *i)
         }
     }
 
     fn set_text(&self, i: usize, text: &str) {
-        if let Some(Some(item)) = self.items.get(i) {
+        if let Some(Some(item)) = self.items.borrow().get(i) {
             self.tree.set_item_text(item, text);
+        }
+    }
+
+    /// Select command `i` if it's shown.
+    fn select_command(&self, i: usize) {
+        if let Some(Some(item)) = self.items.borrow().get(i) {
+            #[cfg(windows)]
+            self.tree.select_item(item);
+            #[cfg(not(windows))]
+            self.tree.select(item);
         }
     }
 
@@ -146,15 +199,14 @@ impl CommandTree {
         self.tree.on_selection_changed(move |_| f());
     }
 }
-
 fn labelled(parent: &Dialog, sizer: &BoxSizer, text: &str) {
     let l = StaticText::builder(parent).with_label(&format!("{text}:")).build();
     sizer.add(&l, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 8);
 }
 
 /// Ask for a key press. `None` if cancelled with Escape.
-fn capture(parent: &Dialog, name: &str) -> Option<Combo> {
-    let prompt = format!("Press the new shortcut for {name}. Escape cancels.");
+fn capture(parent: &Dialog, prompt: &str) -> Option<Combo> {
+    let prompt = prompt.to_string();
     let dlg = Dialog::builder(parent, "Press a Shortcut").with_style(DialogStyle::DefaultDialogStyle).build();
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     let text = StaticText::builder(&dlg).with_label(&prompt).build();
@@ -201,9 +253,20 @@ pub fn show() {
         .build();
     let root = BoxSizer::builder(Orientation::Vertical).build();
 
+    // Search: by name, or by shortcut (typed, or pressed with the button).
+    labelled(&dlg, &root, "Search commands by name or shortcut");
+    let srow = BoxSizer::builder(Orientation::Horizontal).build();
+    let search = TextCtrl::builder(&dlg).build();
+    search.set_accessibility_label("Search commands by name or shortcut");
+    let find_key = Button::builder(&dlg).with_label("Find by &Pressing a Key...").build();
+    srow.add(&search, 1, SizerFlag::All, 4);
+    srow.add(&find_key, 0, SizerFlag::All, 4);
+    root.add_sizer(&srow, 0, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right, 4);
+
     labelled(&dlg, &root, "Commands");
     let texts: Vec<String> = cmds.iter().map(|c| item_text(c, &map.borrow())).collect();
-    let list = CommandTree::new(&dlg, &groups(&cmds), &texts);
+    let list = CommandTree::new(&dlg);
+    list.fill(&groups(&cmds, &(0..cmds.len()).collect::<Vec<_>>()), &texts, false);
     // The text currently shown for each command, in `cmds` order.
     let shown: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(texts));
     let selected_cmd = {
@@ -277,6 +340,54 @@ pub fn show() {
         let r = refresh.clone();
         list.on_selection_changed(move || r());
     }
+    // Refill the tree with what matches the search (all of it, collapsed,
+    // when the search is empty; otherwise the matches, opened, the first
+    // one selected). Returns how many commands match.
+    let apply_search = {
+        let (cmds, map, shown, list, r) = (cmds.clone(), map.clone(), shown.clone(), list.clone(), refresh.clone());
+        move || -> usize {
+            let q = search.get_value();
+            let (texts, keep) = {
+                let m = map.borrow();
+                let texts: Vec<String> = cmds.iter().map(|c| item_text(c, &m)).collect();
+                let keep: Vec<usize> = (0..cmds.len()).filter(|&i| matches(&cmds[i], &m, &q)).collect();
+                (texts, keep)
+            };
+            let g = groups(&cmds, &keep);
+            let searching = !q.trim().is_empty();
+            list.fill(&g, &texts, searching);
+            *shown.borrow_mut() = texts;
+            match g.first().and_then(|(_, v)| v.first()) {
+                Some(&first) if searching => list.select_command(first),
+                _ => list.select_first(),
+            }
+            r();
+            keep.len()
+        }
+    };
+    {
+        let apply = apply_search.clone();
+        search.on_text_changed(move |_| {
+            apply();
+        });
+    }
+    {
+        let (cmds, map, apply, list) = (cmds.clone(), map.clone(), apply_search.clone(), list.clone());
+        find_key.on_click(move |_| {
+            let Some(combo) = capture(&dlg, "Press the shortcut to look for. Escape cancels.") else { return };
+            search.set_value(&combo.display());
+            apply();
+            let users: Vec<String> =
+                cmds.iter().filter(|c| map.borrow().keys(&c.id).contains(&combo)).map(|c| c.name.clone()).collect();
+            let msg = match users.as_slice() {
+                [] => format!("{} isn't used", combo.spoken()),
+                [one] => format!("{} is {one}", combo.spoken()),
+                many => format!("{} is used by {} commands: {}", combo.spoken(), many.len(), many.join(", ")),
+            };
+            with(|s| s.say(&msg));
+            list.focus();
+        });
+    }
     {
         let (cmds, map, r, selected_cmd, list) =
             (cmds.clone(), map.clone(), refresh.clone(), selected_cmd.clone(), list.clone());
@@ -285,7 +396,7 @@ pub fn show() {
                 with(|s| s.say("Choose a command first (not a category)"));
                 return;
             };
-            let Some(combo) = capture(&dlg, &c.name) else { return };
+            let Some(combo) = capture(&dlg, &format!("Press the new shortcut for {}. Escape cancels.", c.name)) else { return };
             let owner = map.borrow().command_for(combo).map(str::to_string);
             if let Some(owner) = owner.filter(|o| *o != c.id) {
                 let owner_name = cmds.iter().find(|x| x.id == owner).map_or(owner.clone(), |x| x.name.clone());
@@ -355,4 +466,28 @@ pub fn show() {
         s.keymap = new;
         s.relabel_menus();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_by_name_and_by_shortcut() {
+        let cmds = keymap::commands();
+        let map = Keymap::preset("goldwave");
+        let found = |q: &str| -> Vec<String> { cmds.iter().filter(|c| matches(c, &map, q)).map(|c| c.id.clone()).collect() };
+        // Every word must be there, in any order.
+        assert_eq!(found("speak position"), ["speak_position"]);
+        assert_eq!(found("POSITION speak"), ["speak_position"]);
+        // A whole shortcut finds what it runs, not Ctrl+Shift+S and friends.
+        assert_eq!(found("Ctrl+S"), ["save"]);
+        assert_eq!(found("ctrl+s"), ["save"]);
+        // Part of a shortcut searches the shortcut text.
+        assert!(found("ctrl+shift").len() > 1);
+        // Empty: everything.
+        assert_eq!(found("  ").len(), cmds.len());
+        assert!(found("zoom step").iter().any(|id| id == "zoom_set_100ms"));
+        assert!(found("no such command at all").is_empty());
+    }
 }

@@ -123,6 +123,55 @@ pub const ZOOM_LEVELS: &[Step] = &[
 /// Index of the 1-second level, the default zoom.
 pub const DEFAULT_ZOOM: usize = 10;
 
+/// A short key for a zoom step, for command ids: "1smp", "100ms".
+pub fn step_key(step: Step) -> String {
+    match step {
+        Step::Samples(n) => format!("{n}smp"),
+        Step::Millis(ms) => format!("{ms}ms"),
+    }
+}
+
+/// The zoom level next to `step` (which may be a custom step, not one of
+/// the levels) at `rate`: the coarsest level finer than it, or the finest
+/// level coarser than it. Stays at the end of the list.
+pub fn level_beside(step: Step, rate: u32, finer: bool) -> usize {
+    let size = |s: Step| match s {
+        // Compare in fractions of a frame so sample and time steps line
+        // up even where a time step rounds to the same frame count.
+        Step::Samples(n) => n as f64,
+        Step::Millis(ms) => ms as f64 * rate as f64 / 1000.0,
+    };
+    let at = size(step);
+    if finer {
+        ZOOM_LEVELS.iter().rposition(|l| size(*l) < at - 1e-9).unwrap_or(0)
+    } else {
+        ZOOM_LEVELS.iter().position(|l| size(*l) > at + 1e-9).unwrap_or(ZOOM_LEVELS.len() - 1)
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    #[test]
+    fn levels_beside_a_custom_step() {
+        // 75 ms sits between 50 ms (index 6) and 100 ms (index 7).
+        assert_eq!(level_beside(Step::Millis(75), 44100, true), 6);
+        assert_eq!(level_beside(Step::Millis(75), 44100, false), 7);
+        // A level itself: its neighbours.
+        assert_eq!(level_beside(Step::Millis(100), 44100, true), 6);
+        assert_eq!(level_beside(Step::Millis(100), 44100, false), 8);
+        // 300 samples at 44.1 kHz (6.8 ms): between 5 ms and 10 ms.
+        assert_eq!(level_beside(Step::Samples(300), 44100, true), 4);
+        assert_eq!(level_beside(Step::Samples(300), 44100, false), 5);
+        // Past the ends.
+        assert_eq!(level_beside(Step::Samples(1), 44100, true), 0);
+        assert_eq!(level_beside(Step::Millis(3_600_000), 44100, false), ZOOM_LEVELS.len() - 1);
+        assert_eq!(step_key(Step::Millis(250)), "250ms");
+        assert_eq!(step_key(Step::Samples(10)), "10smp");
+    }
+}
+
 /// Parse a user-typed time. Accepts `h:mm:ss.fff`, `m:ss.fff`, `ss.fff`,
 /// a number with an `s`/`ms` suffix, or a sample count with `smp` suffix.
 pub fn parse_time(text: &str, rate: u32) -> Option<usize> {

@@ -57,6 +57,15 @@ pub const SPEAK_INFO: Id = 1305;
 pub const SPEAK_PEAK: Id = 1306;
 pub const ZOOM_IN: Id = 1310;
 pub const ZOOM_OUT: Id = 1311;
+/// View > Zoom Step: ZOOM_SET_BASE + index into `ZOOM_LEVELS`, then Custom.
+pub const ZOOM_SET_BASE: Id = 1320;
+pub const ZOOM_SET_LAST: Id = 1339;
+pub const ZOOM_CUSTOM: Id = 1340;
+
+/// Menu items for commands that otherwise only have keys (`keymap`'s
+/// `Action::Key`): KEY_CMD_BASE + index into `keymap::key_commands()`.
+pub const KEY_CMD_BASE: Id = 2000;
+pub const KEY_CMD_LAST: Id = 2299;
 
 pub const SETTINGS: Id = 1350;
 pub const KEYMAP: Id = 1351;

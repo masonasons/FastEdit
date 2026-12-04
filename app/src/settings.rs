@@ -166,7 +166,61 @@ pub struct Settings {
     pub plugin_folders: Vec<PathBuf>,
     /// What a plugin effect opens with.
     pub plugin_view: PluginView,
+    /// Varispeed's slowest and fastest speeds (percent of normal) and how far
+    /// each press moves it.
+    pub speed_min_pct: f64,
+    pub speed_max_pct: f64,
+    pub speed_step: f64,
+    pub speed_step_unit: SpeedUnit,
+    /// Where Open and Save As start (None: the system's choice).
+    pub open_dir: Option<PathBuf>,
+    pub save_dir: Option<PathBuf>,
+    /// Start in the folder last opened from / saved to instead.
+    pub remember_dirs: bool,
+    /// Those folders (kept in settings.ini, not shown in the dialog).
+    pub last_open_dir: Option<PathBuf>,
+    pub last_save_dir: Option<PathBuf>,
 }
+
+/// The folder a file dialog starts in: the one used last (when
+/// remembering, and it's still there), else the chosen default (if it's
+/// there), else None for the system's choice.
+pub fn start_dir(remember: bool, last: Option<&std::path::Path>, default: Option<&std::path::Path>) -> Option<PathBuf> {
+    let usable = |p: Option<&std::path::Path>| p.filter(|p| p.is_dir()).map(std::path::Path::to_path_buf);
+    if remember && let Some(d) = usable(last) {
+        return Some(d);
+    }
+    usable(default)
+}
+
+/// What varispeed's step is counted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeedUnit {
+    /// Musical: each step multiplies the speed (tape-like pitch steps).
+    #[default]
+    Semitones,
+    /// Each step adds or takes away this many percent of normal speed.
+    Percent,
+}
+
+impl SpeedUnit {
+    pub const ALL: [SpeedUnit; 2] = [SpeedUnit::Semitones, SpeedUnit::Percent];
+    fn key(self) -> &'static str {
+        match self {
+            SpeedUnit::Semitones => "semitones",
+            SpeedUnit::Percent => "percent",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            SpeedUnit::Semitones => "Semitones",
+            SpeedUnit::Percent => "Percent of normal speed",
+        }
+    }
+}
+
+/// Limits for the varispeed settings (percent).
+pub const SPEED_PCT: (f64, f64) = (5.0, 1600.0);
 
 /// What a plugin effect's dialog shows first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -312,6 +366,17 @@ impl Default for Settings {
             cache_dir: None,
             plugin_folders: Vec::new(),
             plugin_view: PluginView::List,
+            // As it always was: a semitone a press, a quarter to four times.
+            speed_min_pct: 25.0,
+            speed_max_pct: 400.0,
+            speed_step: 1.0,
+            speed_step_unit: SpeedUnit::Semitones,
+            open_dir: None,
+            save_dir: None,
+            // Linux file dialogs don't remember; this does, everywhere.
+            remember_dirs: true,
+            last_open_dir: None,
+            last_save_dir: None,
         }
     }
 }
@@ -399,6 +464,15 @@ impl Settings {
                         s.plugin_folders.push(PathBuf::from(f));
                     }
                 }
+                "speed_min_percent" => s.speed_min_pct = v.parse::<f64>().unwrap_or(25.0).clamp(SPEED_PCT.0, 100.0),
+                "speed_max_percent" => s.speed_max_pct = v.parse::<f64>().unwrap_or(400.0).clamp(100.0, SPEED_PCT.1),
+                "speed_step" => s.speed_step = v.parse::<f64>().unwrap_or(1.0).clamp(0.01, 100.0),
+                "speed_step_unit" => s.speed_step_unit = SpeedUnit::ALL.into_iter().find(|u| u.key() == v).unwrap_or_default(),
+                "open_folder" => s.open_dir = opt(v).map(PathBuf::from),
+                "save_folder" => s.save_dir = opt(v).map(PathBuf::from),
+                "remember_folders" => s.remember_dirs = v == "true",
+                "last_open_folder" => s.last_open_dir = opt(v).map(PathBuf::from),
+                "last_save_folder" => s.last_save_dir = opt(v).map(PathBuf::from),
                 "plugin_view" => s.plugin_view = PluginView::ALL.into_iter().find(|m| m.key() == v).unwrap_or_default(),
                 _ => {}
             }
@@ -455,6 +529,22 @@ impl Settings {
             self.cache_dir.as_deref().map(|p| p.display().to_string()).unwrap_or_default(),
         );
         text.push_str(&format!("plugin_view = {}\n", self.plugin_view.key()));
+        text.push_str(&format!(
+            "speed_min_percent = {}\nspeed_max_percent = {}\nspeed_step = {}\nspeed_step_unit = {}\n",
+            self.speed_min_pct,
+            self.speed_max_pct,
+            self.speed_step,
+            self.speed_step_unit.key()
+        ));
+        let dir = |d: &Option<PathBuf>| d.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
+        text.push_str(&format!(
+            "open_folder = {}\nsave_folder = {}\nremember_folders = {}\nlast_open_folder = {}\nlast_save_folder = {}\n",
+            dir(&self.open_dir),
+            dir(&self.save_dir),
+            self.remember_dirs,
+            dir(&self.last_open_dir),
+            dir(&self.last_save_dir)
+        ));
         for f in &self.plugin_folders {
             text.push_str(&format!("plugin_folder = {}\n", f.display()));
         }
@@ -607,6 +697,15 @@ pub fn show() {
         10.0,
         0,
     );
+    let speed_min = p.number("Slowest varispeed (percent of normal speed)", SPEED_PCT.0, 100.0, cur.speed_min_pct, 5.0, 0);
+    let speed_max = p.number("Fastest varispeed (percent of normal speed)", 100.0, SPEED_PCT.1, cur.speed_max_pct, 25.0, 0);
+    let speed_step = p.number("Varispeed step", 0.01, 100.0, cur.speed_step, 0.5, 2);
+    let unit_labels = strings(SpeedUnit::ALL.iter().map(|u| u.label()));
+    let speed_unit = p.choice(
+        "Varispeed step is in",
+        &unit_labels,
+        SpeedUnit::ALL.iter().position(|u| *u == cur.speed_step_unit).unwrap_or(0),
+    );
     let presets_first = p.checkbox("Put the Presets list first in effect dialogs", cur.presets_first);
     p.finish();
 
@@ -679,7 +778,28 @@ pub fn show() {
     let zoom = p.choice("Starting zoom step", &zoom_labels, cur.default_zoom);
     let remember_fx =
         p.checkbox("Effects open with the settings you last used (otherwise their defaults)", cur.remember_effect_settings);
+    let show_dir = |d: &Option<PathBuf>| d.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
+    let open_dir = p.text("Open files from (blank for the system's choice)", &show_dir(&cur.open_dir));
+    let browse_open = p.button("Browse for the open folder...");
+    let save_dir = p.text("Save files to (blank for the system's choice)", &show_dir(&cur.save_dir));
+    let browse_save = p.button("Browse for the save folder...");
+    let remember_dirs = p.checkbox("Start in the folder last opened from or saved to", cur.remember_dirs);
     p.finish();
+    for (button, field, title) in [
+        (browse_open, open_dir, "Choose the folder to open files from"),
+        (browse_save, save_dir, "Choose the folder to save files to"),
+    ] {
+        button.on_click(move |_| {
+            let start = opt(&field.get_value()).unwrap_or_default();
+            let d = DirDialog::builder(&dlg, title, &start).build();
+            if d.show_modal() == ID_OK
+                && let Some(path) = d.get_path()
+            {
+                field.set_value(&path);
+            }
+            field.set_focus();
+        });
+    }
 
     // --- Updates
     let p = Page::new(&book, "Updates");
@@ -837,6 +957,16 @@ pub fn show() {
             cache_dir: opt(&cache_folder.get_value()).map(PathBuf::from),
             plugin_folders: user_folders.borrow().clone(),
             plugin_view: PluginView::ALL[sel(&plugin_view)],
+            speed_min_pct: speed_min.value().clamp(SPEED_PCT.0, 100.0),
+            speed_max_pct: speed_max.value().clamp(100.0, SPEED_PCT.1),
+            speed_step: speed_step.value().clamp(0.01, 100.0),
+            speed_step_unit: SpeedUnit::ALL[sel(&speed_unit)],
+            open_dir: opt(&open_dir.get_value()).map(PathBuf::from),
+            save_dir: opt(&save_dir.get_value()).map(PathBuf::from),
+            remember_dirs: remember_dirs.is_checked(),
+            // Not in the dialog: kept as they were.
+            last_open_dir: cur.last_open_dir.clone(),
+            last_save_dir: cur.last_save_dir.clone(),
         };
         dlg.destroy();
         let folders_changed = new.plugin_folders != cur.plugin_folders;
@@ -858,6 +988,19 @@ mod tests {
     #[test]
     fn selected_channels_are_all_you_hear_by_default() {
         assert_eq!(Settings::default().channel_playback, ChannelPlayback::MuteUnselected);
+    }
+
+    #[test]
+    fn file_dialogs_start_where_they_should() {
+        let here = std::env::temp_dir();
+        let gone = here.join("fastedit-no-such-folder-xyz");
+        // Remembering, with a last folder that's there: that one.
+        assert_eq!(start_dir(true, Some(&here), Some(&gone)), Some(here.clone()));
+        // Not remembering: the default, if it exists; else the system's.
+        assert_eq!(start_dir(false, Some(&gone), Some(&here)), Some(here.clone()));
+        assert_eq!(start_dir(true, Some(&gone), Some(&gone)), None);
+        assert_eq!(start_dir(true, None, None), None);
+        assert!(Settings::default().remember_dirs);
     }
 
     #[test]
