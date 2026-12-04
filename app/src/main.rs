@@ -23,6 +23,7 @@ mod number;
 mod plugin_dialog;
 mod plugins;
 mod presets;
+mod recording;
 mod progress;
 mod settings;
 mod state;

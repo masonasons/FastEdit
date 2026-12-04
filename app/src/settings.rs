@@ -180,6 +180,13 @@ pub struct Settings {
     /// Those folders (kept in settings.ini, not shown in the dialog).
     pub last_open_dir: Option<PathBuf>,
     pub last_save_dir: Option<PathBuf>,
+    /// What F9 records from (`fastedit_record::SourceId` strings), set in
+    /// Recording Setup (Shift+F9).
+    pub record_sources: Vec<String>,
+    /// Rate and channels of a recording that starts a new sound (one that
+    /// goes into an open sound takes that sound's).
+    pub record_rate: u32,
+    pub record_channels: usize,
 }
 
 /// The folder a file dialog starts in: the one used last (when
@@ -377,6 +384,9 @@ impl Default for Settings {
             remember_dirs: true,
             last_open_dir: None,
             last_save_dir: None,
+            record_sources: Vec::new(),
+            record_rate: 44100,
+            record_channels: 2,
         }
     }
 }
@@ -468,6 +478,13 @@ impl Settings {
                 "speed_max_percent" => s.speed_max_pct = v.parse::<f64>().unwrap_or(400.0).clamp(100.0, SPEED_PCT.1),
                 "speed_step" => s.speed_step = v.parse::<f64>().unwrap_or(1.0).clamp(0.01, 100.0),
                 "speed_step_unit" => s.speed_step_unit = SpeedUnit::ALL.into_iter().find(|u| u.key() == v).unwrap_or_default(),
+                "record_source" => {
+                    if let Some(id) = opt(v) {
+                        s.record_sources.push(id);
+                    }
+                }
+                "record_rate" => s.record_rate = v.parse::<u32>().unwrap_or(44100).clamp(8000, 192_000),
+                "record_channels" => s.record_channels = v.parse::<usize>().unwrap_or(2).clamp(1, 2),
                 "open_folder" => s.open_dir = opt(v).map(PathBuf::from),
                 "save_folder" => s.save_dir = opt(v).map(PathBuf::from),
                 "remember_folders" => s.remember_dirs = v == "true",
@@ -545,6 +562,10 @@ impl Settings {
             dir(&self.last_open_dir),
             dir(&self.last_save_dir)
         ));
+        text.push_str(&format!("record_rate = {}\nrecord_channels = {}\n", self.record_rate, self.record_channels));
+        for id in &self.record_sources {
+            text.push_str(&format!("record_source = {id}\n"));
+        }
         for f in &self.plugin_folders {
             text.push_str(&format!("plugin_folder = {}\n", f.display()));
         }
@@ -967,6 +988,9 @@ pub fn show() {
             // Not in the dialog: kept as they were.
             last_open_dir: cur.last_open_dir.clone(),
             last_save_dir: cur.last_save_dir.clone(),
+            record_sources: cur.record_sources.clone(),
+            record_rate: cur.record_rate,
+            record_channels: cur.record_channels,
         };
         dlg.destroy();
         let folders_changed = new.plugin_folders != cur.plugin_folders;

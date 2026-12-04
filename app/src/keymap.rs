@@ -372,6 +372,12 @@ fn fixed() -> Vec<(&'static str, &'static str, &'static str, Action)> {
         ("play_stop", "Play or stop", "Playback", Key(PlayStop)),
         ("pause", "Pause", "Playback", Menu(ids::PAUSE)),
         ("stop", "Stop", "Playback", Menu(ids::STOP)),
+        ("record_new", "Record into a new sound, or stop recording", "Recording", Menu(ids::RECORD_NEW)),
+        ("record", "Record into this sound at the cursor, or stop recording", "Recording", Menu(ids::RECORD)),
+        ("record_stop", "Stop recording", "Recording", Menu(ids::RECORD_STOP)),
+        ("record_pause", "Pause or resume recording", "Recording", Menu(ids::RECORD_PAUSE)),
+        ("record_time", "Speak the recording time", "Recording", Menu(ids::RECORD_TIME)),
+        ("record_setup", "Recording setup", "Recording", Menu(ids::RECORD_SETUP)),
         ("scan_back", "Rewind (hold)", "Playback", Key(ScanBack)),
         ("scan_forward", "Fast forward (hold)", "Playback", Key(ScanForward)),
         ("normal_play", "Normal speed play", "Playback", Key(NormalPlay)),
@@ -573,6 +579,13 @@ const GOLDWAVE: &[(&str, &[&str])] = &[
     ("effect:silence", &["Ctrl+0"]),
     ("effect:trim_silence", &["Ctrl+Backspace"]),
     ("repeat_effect", &["Ctrl+R"]),
+    // GoldWave's manual: F9 records in a new file, Ctrl+F9 in the active
+    // file, Ctrl+F8 / Ctrl+F7 stop and pause recording.
+    ("record_new", &["F9"]),
+    ("record", &["Ctrl+F9"]),
+    ("record_stop", &["Ctrl+F8"]),
+    ("record_pause", &["Ctrl+F7"]),
+    ("record_setup", &["Shift+F9"]),
     ("reopen_effect", &["Ctrl+Shift+R"]),
     ("play1", &["F2"]),
     ("play2", &["F3"]),
@@ -635,6 +648,12 @@ const GOLDWAVE: &[(&str, &[&str])] = &[
 /// keep FastEdit's keys where they don't clash (speech info, settings).
 const SOUNDFORGE: &[(&str, &[&str])] = &[
     ("new", &["Ctrl+N", "Ctrl+Shift+N"]),
+    // Sound Forge's own record key is Ctrl+R; F9 / Shift+F9 as in GoldWave.
+    ("record_new", &["F9"]),
+    ("record", &["Ctrl+F9", "Ctrl+R"]),
+    ("record_stop", &["Ctrl+F8"]),
+    ("record_pause", &["Ctrl+F7"]),
+    ("record_setup", &["Shift+F9"]),
     ("open", &["Ctrl+O", "Ctrl+Alt+F2"]),
     ("save", &["Ctrl+S", "Alt+Shift+F2"]),
     ("save_as", &["Ctrl+Shift+S", "Alt+F2"]),

@@ -69,6 +69,14 @@ pub const KEY_CMD_LAST: Id = 2299;
 
 pub const SETTINGS: Id = 1350;
 pub const KEYMAP: Id = 1351;
+pub const RECORD_SETUP: Id = 1352;
+
+/// Control menu: recording.
+pub const RECORD: Id = 1360;
+pub const RECORD_PAUSE: Id = 1361;
+pub const RECORD_TIME: Id = 1362;
+pub const RECORD_NEW: Id = 1363;
+pub const RECORD_STOP: Id = 1364;
 
 pub const KEYS_HELP: Id = 1401;
 pub const ABOUT: Id = 1402;

@@ -14,5 +14,12 @@
 	     builds. -->
 	<key>com.apple.security.cs.disable-library-validation</key>
 	<true/>
+	<!-- Recording from a microphone or other input. Under the hardened
+	     runtime the system refuses audio input without it (silence, no
+	     prompt), even with NSMicrophoneUsageDescription in Info.plist.
+	     System audio and app recording (Core Audio taps) need no
+	     entitlement, only NSAudioCaptureUsageDescription. -->
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
 </dict>
 </plist>

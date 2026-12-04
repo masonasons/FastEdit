@@ -532,6 +532,56 @@ directly; program-change params hidden). Pinned `clack-host`/
   → load on a real plugin.
 - Not done: editors on Linux, side-chains.
 
+## Recording (`fastedit-record`, `app/src/recording.rs`)
+
+- **Any mix of sources** at once: input devices, "System audio" and
+  individual applications. `SourceId`s are stable strings (`device:<id>`,
+  `system`, `app:<program>`: Windows exe name lowercased, macOS bundle id,
+  Linux binary/name), saved as `record_source` lines in settings.ini.
+- The crate has **no dependency on the rest of FastEdit and nothing that
+  builds C**, so `cargo check -p fastedit-record --target
+  aarch64-apple-darwin` / `x86_64-unknown-linux-gnu` works from Windows.
+  Backends (`win.rs`, `mac.rs`, `linux.rs`) provide `support()`,
+  `sources()`, `open(id, name, SinkMaker)`; each stream of a source writes
+  interleaved f32 **already at the recording's rate and channels** into its
+  own `Sink` (`SinkMaker::sink()`, callable later for streams that appear
+  mid-recording; each sink is its own mixer input).
+- `mixer.rs` (tested): paced by the wall clock (so a silent/stalled source
+  can't hold others up; an idle loopback delivers nothing), each input
+  primes to a 120 ms backlog then is read with FastRoute's Catmull-Rom
+  drift correction (±0.25% max, on a smoothed backlog); running dry =
+  silence until it refills; a backlog past 4× is skipped forward. Peak via
+  `fetch_max` on f32 bits.
+- **Windows** (`win.rs`, ported from FastRoute `capture.cpp`/`devices.cpp`;
+  checked for real with `examples/record_check.rs`: devices, system audio,
+  NVDA alone, all three mixed): devices = shared capture with
+  `AUTOCONVERTPCM` to our format; system = process loopback **excluding
+  FastEdit's own process** (Win10 2004+, `RtlGetVersion` build ≥ 19041), else
+  default-output endpoint loopback; apps = process loopback include-tree on
+  the program's **root process** (`capture_target`, tested: the Discord /
+  Chromium case). App names: session display name, else the exe's
+  FileDescription tidied (`tidy_description`), else the file name.
+  **windows-rs clears a `PROPVARIANT` on drop** (Drop impl lives in
+  `src/extensions/`): the activation blob points at stack params, so the
+  PROPVARIANT is `ManuallyDrop` (it was heap corruption, C0000374).
+- **App:** keys from GoldWave's manual: F9 records into a new sound,
+  Ctrl+F9 into the current sound at the cursor (either stops it again),
+  Ctrl+F8 stops, Ctrl+F7 pauses (Sound Forge preset also Ctrl+R into the
+  current sound); Shift+F9 /
+  Options > Recording Setup (list of sources, Space or the checkbox turns
+  one on; chosen sources are listed first, sorted when the list is filled,
+  not on each toggle; saved sources not present are listed as "not playing now" /
+  "not connected"; Refresh; rate/channels for recordings that start a new
+  sound; support problems shown in a Notes field). Control menu: Record New
+  Sound, Record into This Sound, Stop Recording, Pause Recording, Speak
+  Recording Time (unbound). Stop (F8/Escape) ends a
+  recording. The 40 ms tick drains into an `AudioBuilder` (disk cache
+  aware) and shows "Recording m:ss" in the status bar. On stop it's
+  `paste_at("Record", cursor)` into the current sound (its rate and
+  channels, selected channels, recording left selected) or a new sound if
+  none was open or the current one's rate differs. Closing FastEdit while
+  recording keeps the recording (then the unsaved prompt).
+
 ## Playback engine notes
 
 - Commands: `Play { from, region, looping }`, `Region` (live marker changes
@@ -703,6 +753,58 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, &Window, Help.
   items with stock ids the stock shortcuts, which is how effects once showed
   "Ctrl+O" in their labels. Effects start at 10000; a keymap test checks.
 
+## Recording: macOS
+
+- `crates/fastedit-record/src/mac.rs` (+ `mac/ffi.rs`, hand-written Core
+  Audio / CF / objc / libSystem declarations; `mac/logic.rs`, plain logic
+  that `tests/mac_logic.rs` includes so it's tested on every OS). Devices
+  (`device:<device UID>`): an IOProc on the device. System (`system`) and
+  apps (`app:<bundle id>`): a `CATapDescription` (global stereo tap
+  excluding FastEdit's own process object, or a stereo mixdown of the app's
+  process objects) → `AudioHardwareCreateProcessTap` → a private aggregate
+  device holding only the tap (UID `org.fastedit.record.<pid>.<n>`, never
+  listed as an input) → IOProc; torn down in reverse by the monitor thread
+  when the `Capture` drops (`Io` / `TapSession` also tear down on drop).
+  IOProcs take the first two channels, map them and resample to the
+  recording's rate in the callback (`logic::Converter` / `Resampler`:
+  64-tap Kaiser sinc, no allocation, rate changes picked up from the
+  monitor's 250 ms poll; equal rates pass through bit for bit).
+- App grouping (`logic::owner_key`): an ordinary (Dock) app is itself;
+  else the outermost `.app` in its executable path (Chrome/Electron
+  helpers, Firefox's plugin-container); else the private
+  `responsibility_get_pid_responsible_for_pid` (dlsym'd; WebKit's GPU
+  process → Safari, `afplay` → Terminal); else its bundle id or executable
+  name. Bundle ids that extend the app's (`com.google.Chrome.helper`) also
+  belong. Listed: processes running output; `open` takes every process
+  object of the app, waits if it's running without audio yet, says "X isn't
+  running." otherwise, and re-checks every second (new helpers, restarts:
+  `kAudioTapPropertyDescription`, else a new tap).
+- Minimum OS: devices on any supported macOS; taps need 14.2
+  (`kern.osproductversion` + `dlsym` of the tap calls + `objc_getClass`,
+  so nothing 14.2-only is linked and the app still launches on 11).
+- Permissions: `NSMicrophoneUsageDescription` and
+  `NSAudioCaptureUsageDescription` in the Info.plist (`build-mac.sh`), and
+  **keep `com.apple.security.device.audio-input`** in the entitlements
+  (hardened runtime refuses input without it). Denied permission gives
+  silence, not an error, so: microphone via `AVCaptureDevice
+  authorizationStatusForMediaType:`; system audio via the private
+  `TCCAccessPreflight` (dlopen'd, as AudioCap does); checked at open and
+  every 2 s, failing with a sentence naming the System Settings pane.
+- `CLOCK_FROM_OUTPUT` (off): clock the aggregate from the default output
+  device like AudioCap; turn on if a tap-only aggregate never calls its
+  IOProc on some Mac.
+- **Verified:** only `cargo check` / `clippy --all-targets` for
+  `aarch64-apple-darwin` and `x86_64-apple-darwin` from Windows, and the
+  logic tests on Windows. **Never run on a Mac.** To try it there:
+  `cargo test -p fastedit-record`, then
+  `cargo run -p fastedit-record --example record` (lists support and
+  sources with ids) and
+  `... --example record -- 10 out.wav system` / `app:<bundle id>` /
+  `device:<uid>` (several ids mix); check the WAV, the permission prompts
+  (run from Terminal, Terminal gets them), denying each, an app started
+  after recording begins, and that FastEdit's own playback isn't in
+  `system` in the app.
+
 ## macOS notes
 
 - Don't title a menu "Window" there: wxWidgets takes it as the system
@@ -710,9 +812,30 @@ Menus: File, Edit, Co&ntrol, View, Effe&cts, &Tools, Options, &Window, Help.
   removals of our items aborted (issue #2). The open-sounds menu is
   "Sounds" on macOS (`state::WINDOW_MENU_TITLE`).
 
+## Recording: Linux
+
+`crates/fastedit-record/src/linux.rs` uses the PulseAudio client API
+(`libpulse-binding`; pipewire-pulse serves it on PipeWire). Each `sources()`
+/ `support()` call connects, asks and disconnects; each capture owns a
+thread running a plain mainloop + context in 50 ms turns (so all the
+binding's non-`Send` objects stay on one thread and drop never waits
+longer). No autospawn. Devices `device:<source name>` (monitors left out,
+DONT_MOVE so an unplugged mic fails rather than recording another one);
+`system` = `@DEFAULT_MONITOR@` (includes FastEdit's own playback; follows
+a new default output); `app:<application.process.binary, else
+application.name>`: one monitor stream per sink input (`set_monitor_stream`
+on its sink's monitor index, like pavucontrol), sink-input events followed
+(new streams join, moved ones are re-made, FastEdit's own pid left out);
+an app with nothing playing records silence until it plays. Sinks of
+ended streams are reused so mixer inputs don't pile up. Pure logic in
+`linux_logic.rs` (tested on every OS). Check from Windows with
+`LIBPULSE_NO_PKG_CONFIG=1` (cross pkg-config fails otherwise).
+**Verified:** only `check`/`clippy --target x86_64-unknown-linux-gnu` and
+the logic tests; never run against a server.
+
 ## Roadmap / not done
 
 Checking the Linux app with Orca and the macOS app with VoiceOver; Linux
 Text to Speech voices; GPU waveform view for sighted collaborators;
 system clipboard; FastPlay convolution
-and 3D audio (HRTF) ports; noise reduction; recording; Opus saving; a stable (tagged) release for the updater's Stable channel.
+and 3D audio (HRTF) ports; noise reduction; recording on macOS/Linux checked on real machines; Opus saving; a stable (tagged) release for the updater's Stable channel.

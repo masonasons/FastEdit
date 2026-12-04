@@ -72,6 +72,10 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>FastEdit speaks through VoiceOver, which needs permission to send it announcements.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>FastEdit records from your microphone or other inputs when you ask it to.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>FastEdit records the sound your Mac or a chosen app is playing when you ask it to.</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

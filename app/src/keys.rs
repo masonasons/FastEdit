@@ -22,7 +22,7 @@ pub fn key_down(k: &KeyboardEvent) -> bool {
     };
     // Stop when nothing is playing passes the key on, so Escape still does
     // its usual job.
-    if cmd == "stop" && !playing {
+    if cmd == "stop" && !playing && !crate::recording::is_recording() {
         return false;
     }
     let Some(c) = crate::keymap::commands().into_iter().find(|c| c.id == cmd) else { return false };
@@ -190,8 +190,19 @@ pub fn command(id: i32) {
             with(|s| s.pause());
         }
         ids::STOP => {
-            with(|s| s.stop());
+            // Stop ends a recording first (Escape / F8 while recording).
+            if crate::recording::is_recording() {
+                crate::recording::stop();
+            } else {
+                with(|s| s.stop());
+            }
         }
+        ids::RECORD_NEW => crate::recording::toggle(false),
+        ids::RECORD => crate::recording::toggle(true),
+        ids::RECORD_STOP => crate::recording::stop_command(),
+        ids::RECORD_PAUSE => crate::recording::toggle_pause(),
+        ids::RECORD_TIME => crate::recording::speak_time(),
+        ids::RECORD_SETUP => crate::recording::setup(),
         ids::ZOOM_IN => {
             with(|s| s.zoom(true));
         }

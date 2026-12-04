@@ -53,13 +53,18 @@ C++ compiler, plus these development packages. On Fedora:
 sudo dnf install gcc-c++ cmake clang-libs gtk3-devel pipewire-devel \
   alsa-lib-devel dbus-devel speech-dispatcher-devel libXtst-devel \
   libxkbcommon-devel libSM-devel libICE-devel libjpeg-turbo-devel \
-  expat-devel libtiff-devel mesa-libGL-devel mesa-libEGL-devel wayland-devel
+  expat-devel libtiff-devel mesa-libGL-devel mesa-libEGL-devel wayland-devel \
+  pulseaudio-libs-devel
 ```
 
 On Debian/Ubuntu: `build-essential cmake libclang-dev libgtk-3-dev
 libpipewire-0.3-dev libasound2-dev libdbus-1-dev libspeechd-dev libxtst-dev
 libxkbcommon-dev libsm-dev libice-dev libjpeg-dev libexpat1-dev libtiff-dev
-libgl-dev libegl-dev libwayland-dev`.
+libgl-dev libegl-dev libwayland-dev libpulse-dev`.
+
+(`pulseaudio-libs-devel` / `libpulse-dev` is only the PulseAudio client
+library, used for recording; on PipeWire systems pipewire-pulse answers it.
+It doesn't install the PulseAudio server.)
 
 Speech goes to Orca automatically (Speech Dispatcher can be picked in
 Settings). Prism has no render-to-audio voices on Linux, so Tools > Text to

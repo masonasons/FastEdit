@@ -180,6 +180,9 @@ pub fn build_ui(frame: Frame) {
         e.skip(true);
     });
     frame.on_close(|e: WindowEventData| {
+        // A recording in progress is kept: it goes into its sound, which is
+        // then asked about like any unsaved change.
+        crate::recording::finish_for_exit();
         // Closing to install an update: unsaved sounds were asked about
         // before the update was offered (see updates.rs).
         if crate::updates::installing() || confirm_discard_all() {
@@ -323,6 +326,12 @@ fn build_menus() -> MenuBar {
         .append_item(ids::PAUSE, &l(ids::PAUSE, "&Pause"), "Pause or resume playback")
         .append_item(ids::STOP, &l(ids::STOP, "S&top"), "Stop playback")
         .append_separator()
+        .append_item(ids::RECORD_NEW, &l(ids::RECORD_NEW, "Record &New Sound"), "Record from the sources chosen in Recording Setup into a new sound (again to stop)")
+        .append_item(ids::RECORD, &l(ids::RECORD, "&Record into This Sound"), "Record into the current sound at the cursor (again to stop)")
+        .append_item(ids::RECORD_STOP, &l(ids::RECORD_STOP, "Stop Re&cording"), "Stop recording and keep it")
+        .append_item(ids::RECORD_PAUSE, &l(ids::RECORD_PAUSE, "Pa&use Recording"), "Pause or resume the recording")
+        .append_item(ids::RECORD_TIME, &l(ids::RECORD_TIME, "Speak Recording T&ime"), "How long the recording is so far")
+        .append_separator()
         .append_item(ids::GOTO, &l(ids::GOTO, "&Go To..."), "Move the cursor to a typed time")
         .append_item(
             ids::SEEK_AUDIO,
@@ -381,6 +390,11 @@ fn build_menus() -> MenuBar {
     let options = Menu::builder()
         .append_item(ids::SETTINGS, &l(ids::SETTINGS, "&Settings..."), "Play keys, audio device, speech and editing options")
         .append_item(ids::KEYMAP, &l(ids::KEYMAP, "&Keyboard Shortcuts..."), "Change any shortcut, or load the GoldWave or Sound Forge layout")
+        .append_item(
+            ids::RECORD_SETUP,
+            &l(ids::RECORD_SETUP, "&Recording Setup..."),
+            "Choose what to record from: input devices, system audio, applications, any mix",
+        )
         .build();
 
     // Window: next / previous, then the open sounds (filled in by
@@ -698,6 +712,7 @@ mod tests {
 /// 40 ms UI tick: free retired engine objects, notice playback ending,
 /// recover from device loss, keep the status bar current while playing.
 fn tick() {
+    crate::recording::tick();
     with(|s| {
         let Some(en) = s.engine.as_mut() else { return };
         let ev = en.poll();

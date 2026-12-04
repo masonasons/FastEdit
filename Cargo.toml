@@ -6,6 +6,7 @@ members = [
     "crates/fastedit-engine",
     "crates/fastedit-speech",
     "crates/fastedit-plugins",
+    "crates/fastedit-record",
     "crates/fastedit-plugins/tests/fixtures/gain",
     "app",
     "xtask",
@@ -23,6 +24,7 @@ fastedit-dsp = { path = "crates/fastedit-dsp" }
 fastedit-engine = { path = "crates/fastedit-engine" }
 fastedit-speech = { path = "crates/fastedit-speech" }
 fastedit-plugins = { path = "crates/fastedit-plugins" }
+fastedit-record = { path = "crates/fastedit-record" }
 
 [profile.dev]
 # DSP and file decoding are painfully slow unoptimised; keep debug builds usable.

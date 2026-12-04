@@ -155,7 +155,7 @@ jobs:
             build-essential cmake libclang-dev libgtk-3-dev \
             libpipewire-0.3-dev libasound2-dev libdbus-1-dev libspeechd-dev libxtst-dev \
             libxkbcommon-dev libsm-dev libice-dev libjpeg-dev libexpat1-dev libtiff-dev \
-            libgl-dev libegl-dev libwayland-dev
+            libgl-dev libegl-dev libwayland-dev libpulse-dev
       - uses: lukka/get-cmake@latest
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache wxWidgets build
