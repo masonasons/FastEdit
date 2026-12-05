@@ -36,6 +36,7 @@ const LAYOUT: &[Entry] = &[
     Item("flanger", "Flan&ger..."),
     Item("invert", "&Invert"),
     Item("limiter", "&Limiter..."),
+    Item("phaser", "&Phaser..."),
     Item("reverb", "Re&verb..."),
     Item("reverse", "&Reverse"),
     Item("room_reverb", "Room Rever&b..."),
@@ -150,7 +151,8 @@ pub fn build() -> Menu {
     menu
 }
 
-const PLUGINS_LABEL: &str = "&Plugins";
+// P is the Phaser's, and no other letter of "Plugins" is free.
+const PLUGINS_LABEL: &str = "E&xternal Plugins";
 
 #[cfg(test)]
 mod tests {

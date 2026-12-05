@@ -37,6 +37,7 @@ pub fn registry() -> &'static [&'static dyn Effect] {
         // Modulation
         &Flanger,
         &Chorus,
+        &Phaser,
         &Tremolo,
         // Distortion
         &Distortion,
@@ -911,6 +912,203 @@ impl Effect for Tremolo {
         let mut t = TremoloProc { rate: ctx.rate, inc: 0.0, depth: Smooth::new(p[1] / 100.0, ctx.rate), shape: 0, phase: 0.0 };
         t.set_params(p);
         Box::new(t)
+    }
+}
+
+// ===================================================================== Phaser
+
+/// Most all-pass stages (the Stages choice's largest).
+const PHASER_MAX_STAGES: usize = 12;
+const PHASER_STAGES: [&str; 6] = ["2", "4", "6", "8", "10", "12"];
+
+pub struct Phaser;
+static PHASER_PARAMS: [ParamSpec; 7] = [
+    ParamSpec::choice("stages", "Stages", &PHASER_STAGES, 2),
+    ParamSpec::number("rate", "Rate", "Hz", 0.01, 10.0, 0.5, 0.01, 2).limits(0.001, 100.0),
+    ParamSpec::number("low", "Lowest frequency", "Hz", 20.0, 5000.0, 200.0, 10.0, 0).limits(10.0, 20000.0),
+    ParamSpec::number("high", "Highest frequency", "Hz", 100.0, 16000.0, 2000.0, 10.0, 0).limits(10.0, 20000.0),
+    ParamSpec::number("fb", "Feedback", "%", -95.0, 95.0, 50.0, 1.0, 0).limits(-99.0, 99.0),
+    ParamSpec::number("stereo", "Stereo phase", "degrees", 0.0, 180.0, 90.0, 5.0, 0),
+    ParamSpec::number("mix", "Mix", "%", 0.0, 100.0, 50.0, 1.0, 0),
+];
+static PHASER_PRESETS: [crate::Preset; 6] = [
+    crate::Preset { name: "Classic", values: &[2.0, 0.5, 200.0, 2000.0, 50.0, 90.0, 50.0] },
+    crate::Preset { name: "Slow sweep", values: &[1.0, 0.1, 100.0, 4000.0, 30.0, 90.0, 50.0] },
+    crate::Preset { name: "Jet", values: &[5.0, 0.2, 100.0, 8000.0, 85.0, 90.0, 50.0] },
+    crate::Preset { name: "Fast warble", values: &[1.0, 4.0, 400.0, 1600.0, 20.0, 45.0, 50.0] },
+    crate::Preset { name: "Deep", values: &[3.0, 0.3, 150.0, 3000.0, 70.0, 90.0, 50.0] },
+    crate::Preset { name: "Stereo swirl", values: &[2.0, 0.4, 200.0, 2500.0, 40.0, 180.0, 50.0] },
+];
+
+/// A first-order all-pass stage's state.
+#[derive(Clone, Copy, Default)]
+struct AllPass {
+    x1: f32,
+    y1: f32,
+}
+
+/// The classic phaser: the signal through a chain of first-order all-pass
+/// filters whose turnover frequency an LFO sweeps (exponentially, so the
+/// sweep sounds even) between the lowest and highest frequency, mixed with
+/// the dry signal so the phase shifts become moving notches; feedback
+/// around the chain sharpens them. Each channel's LFO is offset by the
+/// stereo phase. All-passes have unity gain and the feedback stays below
+/// 100%, so it's stable at any setting.
+struct PhaserProc {
+    rate: f32,
+    stages: usize,
+    inc: f32,
+    low: Smooth,
+    high: Smooth,
+    fb: Smooth,
+    stereo: f32,
+    mix: Smooth,
+    phase: f32,
+    /// Per channel: the stages and the chain's last output (for feedback).
+    state: Vec<([AllPass; PHASER_MAX_STAGES], f32)>,
+}
+
+impl Processor for PhaserProc {
+    fn set_params(&mut self, p: &[f32]) {
+        self.stages = 2 * (p[0].round().clamp(0.0, (PHASER_STAGES.len() - 1) as f32) as usize + 1);
+        self.inc = p[1].max(0.0) / self.rate;
+        self.low.set(p[2].max(1.0));
+        self.high.set(p[3].max(1.0));
+        self.fb.set((p[4] / 100.0).clamp(-0.99, 0.99));
+        self.stereo = p[5] / 360.0;
+        self.mix.set((p[6] / 100.0).clamp(0.0, 1.0));
+    }
+    fn reset(&mut self) {
+        for (st, last) in self.state.iter_mut() {
+            *st = [AllPass::default(); PHASER_MAX_STAGES];
+            *last = 0.0;
+        }
+        self.phase = 0.0;
+    }
+    fn process(&mut self, _: u64, bufs: &mut [&mut [f32]]) {
+        let n = bufs[0].len();
+        let nch = bufs.len().min(self.state.len());
+        // Keep the swept frequency safely under Nyquist at any rate.
+        let top = self.rate * 0.45;
+        for i in 0..n {
+            let (lo, hi) = (self.low.next().min(top), self.high.next().min(top));
+            let (fb, mix) = (self.fb.next(), self.mix.next());
+            for (ch, b) in bufs.iter_mut().take(nch).enumerate() {
+                let ph = self.phase + self.stereo * ch as f32;
+                let lfo = 0.5 - 0.5 * (TAU * ph).cos();
+                // Exponential sweep from lo to hi (either way round).
+                let f = lo * (hi / lo).powf(lfo);
+                let t = (PI * f / self.rate).tan();
+                let a = (t - 1.0) / (t + 1.0);
+                let (st, last) = &mut self.state[ch];
+                let x = b[i];
+                let mut v = x + fb * *last;
+                for s in st.iter_mut().take(self.stages) {
+                    let y = a * v + s.x1 - a * s.y1;
+                    s.x1 = v;
+                    s.y1 = y;
+                    v = y;
+                }
+                // Denormal guard: a fed-back tail decays towards zero.
+                *last = if v.abs() < 1e-20 { 0.0 } else { v };
+                b[i] = x * (1.0 - mix) + v * mix;
+            }
+            self.phase += self.inc;
+            if self.phase >= 1.0 {
+                self.phase = self.phase.fract();
+            }
+        }
+    }
+}
+
+impl Effect for Phaser {
+    effect_meta!(Phaser, "phaser", "&Phaser...", Modulation);
+    fn params(&self) -> &'static [ParamSpec] {
+        &PHASER_PARAMS
+    }
+    fn presets(&self) -> &'static [crate::Preset] {
+        &PHASER_PRESETS
+    }
+    fn create(&self, ctx: &Ctx, p: &[f32]) -> Box<dyn Processor> {
+        let mut ph = PhaserProc {
+            rate: ctx.rate,
+            stages: 6,
+            inc: 0.0,
+            low: Smooth::new(p[2].max(1.0), ctx.rate),
+            high: Smooth::new(p[3].max(1.0), ctx.rate),
+            fb: Smooth::new((p[4] / 100.0).clamp(-0.99, 0.99), ctx.rate),
+            stereo: 0.25,
+            mix: Smooth::new((p[6] / 100.0).clamp(0.0, 1.0), ctx.rate),
+            phase: 0.0,
+            state: vec![([AllPass::default(); PHASER_MAX_STAGES], 0.0); ctx.channels.max(1)],
+        };
+        ph.set_params(p);
+        Box::new(ph)
+    }
+}
+
+#[cfg(test)]
+mod phaser_tests {
+    use super::*;
+
+    fn ctx(channels: usize) -> Ctx {
+        crate::prepare_ctx(&fastedit_core::Audio::silence(44100, channels, 10), 0..10)
+    }
+
+    /// RMS of a centred-stereo sine through the phaser, per 50 ms window.
+    fn windows(p: &[f32], freq: f32, secs: f32) -> Vec<f32> {
+        let mut proc = Phaser.create(&ctx(2), p);
+        let n = (44100.0 * secs) as usize;
+        let s: Vec<f32> = (0..n).map(|i| (TAU * freq * i as f32 / 44100.0).sin() * 0.5).collect();
+        let (mut l, mut r) = (s.clone(), s);
+        proc.process(0, &mut [&mut l, &mut r]);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        l.chunks(2205).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt()).collect()
+    }
+
+    #[test]
+    fn it_sweeps_notches_through_a_steady_tone() {
+        // A 1 kHz tone through the classic setting: as the notches sweep
+        // past it the level dips and recovers (a plain gain wouldn't).
+        let w = windows(&PHASER_PRESETS[0].values, 1000.0, 4.0);
+        let (lo, hi) = w[4..].iter().fold((f32::MAX, 0f32), |(a, b), &v| (a.min(v), b.max(v)));
+        assert!(hi > 0.3, "loud parts stay loud: {hi}");
+        assert!(lo < hi * 0.5, "the sweep makes a clear dip: {lo} vs {hi}");
+    }
+
+    #[test]
+    fn dry_mix_passes_through_untouched() {
+        let mut p = PHASER_PRESETS[0].values.to_vec();
+        p[6] = 0.0;
+        let w = windows(&p, 1000.0, 1.0);
+        for v in &w[2..] {
+            assert!((v - 0.3536).abs() < 0.01, "{v}");
+        }
+    }
+
+    #[test]
+    fn stays_bounded_at_the_hard_limits() {
+        // Most stages, fastest rate, extreme range, most feedback both ways.
+        for fb in [99.0, -99.0] {
+            let p = [5.0, 100.0, 10.0, 20000.0, fb, 180.0, 100.0];
+            let w = windows(&p, 3000.0, 2.0);
+            assert!(w.iter().all(|v| *v < 10.0), "fb {fb}: {:?}", &w[..4]);
+        }
+    }
+
+    #[test]
+    fn stereo_phase_makes_the_channels_differ() {
+        let mut proc = Phaser.create(&ctx(2), &PHASER_PRESETS[5].values);
+        let s: Vec<f32> = (0..44100).map(|i| (TAU * 800.0 * i as f32 / 44100.0).sin() * 0.5).collect();
+        let (mut l, mut r) = (s.clone(), s);
+        proc.process(0, &mut [&mut l, &mut r]);
+        let diff: f32 = l.iter().zip(&r).map(|(a, b)| (a - b).abs()).sum::<f32>() / l.len() as f32;
+        assert!(diff > 0.01, "centred input comes out different on each side: {diff}");
+        // Mono works too.
+        let mut m = Phaser.create(&ctx(1), &PHASER_PRESETS[0].values);
+        let mut one = vec![0.25f32; 4410];
+        m.process(0, &mut [&mut one]);
+        assert!(one.iter().all(|v| v.is_finite()));
     }
 }
 

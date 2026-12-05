@@ -246,6 +246,14 @@ checked).
   glides speed (pitch + tempo) from a start to an end % (even / smooth /
   exponential; length changes). Both read through a band-limited
   windowed-sinc whose cutoff follows the speed (no aliasing when raised).
+- Phaser (`effects.rs`, Effect menu P; neither FastPlay nor GoldWave has
+  one): 2–12 first-order all-pass stages swept exponentially between the
+  lowest and highest frequency by a cosine LFO (clamped under 0.45 × rate),
+  feedback around the chain (±99% hard limit), per-channel LFO offset
+  (stereo phase), dry/wet mix (50% = deepest notches); 6 presets; tested
+  (moving dip on a steady tone, dry passthrough, bounded at the limits,
+  stereo differs). It took &P, so the plugins submenu is "E&xternal
+  Plugins".
 - Trim Silence (`effects.rs`, GoldWave's: Leading/Trailing/Both,
   threshold dB, silence to keep) is an Offline effect shown in the **Edit**
   menu (Ctrl+Backspace) via `effects_menu::ELSEWHERE`. If nothing is above
