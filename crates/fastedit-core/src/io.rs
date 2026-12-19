@@ -131,9 +131,10 @@ pub fn load_with(path: &Path, progress: &Progress) -> Result<Audio, IoError> {
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| IoError::Unsupported("no audio track".into()))?;
     let track_id = track.id;
+    let is_opus = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS;
     let mut rate = track.codec_params.sample_rate;
     let mut channels = track.codec_params.channels.map(|c| c.count());
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| IoError::Unsupported(e.to_string()))?;
     // Count frames if the stream says how many; otherwise bytes read.
@@ -177,12 +178,31 @@ pub fn load_with(path: &Path, progress: &Progress) -> Result<Audio, IoError> {
         b.push_interleaved(sb.samples());
     }
     let rate = rate.ok_or_else(|| IoError::Decode("unknown sample rate".into()))?;
-    let audio = match builder {
+    let mut audio = match builder {
         Some(b) => b.finish(),
         None => Audio::empty(rate, channels.unwrap_or(2).max(1)),
     };
+    // Ogg Opus marks its end padding with the last page's granule position.
+    if is_opus
+        && let Some(len) = crate::opus::ogg_opus_length(path)
+        && (len as usize) < audio.len()
+    {
+        audio.crop(0..len as usize);
+    }
     progress.finish();
     Ok(audio)
+}
+
+/// Symphonia's decoders plus Opus (libopus, `opus.rs`): Symphonia reads Ogg
+/// and Matroska Opus streams but has no decoder for them.
+fn codecs() -> &'static symphonia::core::codecs::CodecRegistry {
+    static REG: std::sync::OnceLock<symphonia::core::codecs::CodecRegistry> = std::sync::OnceLock::new();
+    REG.get_or_init(|| {
+        let mut r = symphonia::core::codecs::CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut r);
+        r.register_all::<crate::opus::OpusDecoder>();
+        r
+    })
 }
 
 /// Output sample format for WAV.
@@ -215,6 +235,8 @@ pub enum SaveFormat {
     Mp3 { kbps: u16 },
     /// VBR quality 0..=10, like `oggenc -q`.
     Vorbis { quality: u8 },
+    /// Ogg Opus at this bitrate (per stereo pair above two channels).
+    Opus { kbps: u16 },
 }
 
 impl Default for SaveFormat {
@@ -239,6 +261,10 @@ impl SaveFormat {
         SaveFormat::Vorbis { quality: 5 },
         SaveFormat::Vorbis { quality: 7 },
         SaveFormat::Vorbis { quality: 9 },
+        SaveFormat::Opus { kbps: 64 },
+        SaveFormat::Opus { kbps: 96 },
+        SaveFormat::Opus { kbps: 128 },
+        SaveFormat::Opus { kbps: 192 },
     ];
 
     pub fn label(self) -> String {
@@ -247,6 +273,7 @@ impl SaveFormat {
             SaveFormat::Flac { bits } => format!("FLAC, {bits}-bit"),
             SaveFormat::Mp3 { kbps } => format!("MP3, {kbps} kbps"),
             SaveFormat::Vorbis { quality } => format!("Ogg Vorbis, quality {quality}"),
+            SaveFormat::Opus { kbps } => format!("Ogg Opus, {kbps} kbps"),
         }
     }
 
@@ -259,6 +286,7 @@ impl SaveFormat {
             SaveFormat::Flac { bits } => format!("flac{bits}"),
             SaveFormat::Mp3 { kbps } => format!("mp3-{kbps}"),
             SaveFormat::Vorbis { quality } => format!("vorbis-{quality}"),
+            SaveFormat::Opus { kbps } => format!("opus-{kbps}"),
         }
     }
 
@@ -284,6 +312,10 @@ impl SaveFormat {
             let quality = q.parse().ok()?;
             return (quality <= 10).then_some(SaveFormat::Vorbis { quality });
         }
+        if let Some(k) = key.strip_prefix("opus-") {
+            let kbps = k.parse().ok()?;
+            return crate::opus::OPUS_KBPS.contains(&kbps).then_some(SaveFormat::Opus { kbps });
+        }
         None
     }
 
@@ -294,6 +326,7 @@ impl SaveFormat {
             SaveFormat::Flac { .. } => "flac",
             SaveFormat::Mp3 { .. } => "mp3",
             SaveFormat::Vorbis { .. } => "ogg",
+            SaveFormat::Opus { .. } => "opus",
         }
     }
 
@@ -306,6 +339,7 @@ impl SaveFormat {
             SaveFormat::Flac { .. } => &["flac"],
             SaveFormat::Mp3 { .. } => &["mp3"],
             SaveFormat::Vorbis { .. } => &["ogg", "oga"],
+            SaveFormat::Opus { .. } => &["opus"],
         };
         family.contains(&ext.as_str())
     }
@@ -362,6 +396,7 @@ pub fn save_with_loop(
         SaveFormat::Vorbis { quality } => {
             via_temp(path, p, |tmp| crate::encode::write_vorbis(tmp, audio, quality, p))
         }
+        SaveFormat::Opus { kbps } => via_temp(path, p, |tmp| crate::opus::write_opus(tmp, audio, kbps, p)),
     }?;
     progress.finish();
     Ok(())
@@ -853,7 +888,7 @@ mod tests {
 
     #[test]
     fn format_keys() {
-        assert_eq!(SaveFormat::ALL.len(), 13);
+        assert_eq!(SaveFormat::ALL.len(), 17);
         for &f in SaveFormat::ALL {
             assert_eq!(SaveFormat::from_key(&f.key()), Some(f), "{}", f.key());
             assert!(f.same_family(f.extension()));

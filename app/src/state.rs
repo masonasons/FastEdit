@@ -2255,6 +2255,7 @@ fn format_for_existing(p: &std::path::Path, preferred: SaveFormat) -> Option<Sav
         SaveFormat::Flac { bits: 24 },
         SaveFormat::Mp3 { kbps: 192 },
         SaveFormat::Vorbis { quality: 5 },
+        SaveFormat::Opus { kbps: 128 },
     ];
     fallback.into_iter().find(|f| f.same_family(&ext))
 }

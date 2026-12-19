@@ -318,7 +318,7 @@ pub(crate) fn write_mp3(path: &Path, audio: &Audio, kbps: u16, progress: &Progre
 
 /// Vorbis channel `i` takes our (WAV-order) channel `map[i]`: the inverse of
 /// what Symphonia does on decode (Vorbis I spec, section 4.3.9).
-fn vorbis_channel_source(channels: usize, i: usize) -> usize {
+pub(crate) fn vorbis_channel_source(channels: usize, i: usize) -> usize {
     match channels {
         3 => [0, 2, 1][i],
         5 => [0, 2, 1, 3, 4][i],

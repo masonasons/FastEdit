@@ -12,7 +12,7 @@ checked).
 
 | Crate | Path | What it is |
 |---|---|---|
-| `fastedit-core` | `crates/fastedit-core` | Audio storage (piece table of immutable planar `f32` blocks, so cut/paste/undo are O(pieces)), `Document` (markers, cursor, undo), file I/O (Symphonia decode with gapless on; save via `io::save(path, audio, SaveFormat)`: WAV via hound, FLAC via flacenc, MP3 via LAME (`mp3lame-encoder`, statically linked, LGPL), Ogg Vorbis via `vorbis_rs`; encoders in `encode.rs` stream in blocks), time formatting. No UI or device deps. |
+| `fastedit-core` | `crates/fastedit-core` | Audio storage (piece table of immutable planar `f32` blocks, so cut/paste/undo are O(pieces)), `Document` (markers, cursor, undo), file I/O (Symphonia decode with gapless on; save via `io::save(path, audio, SaveFormat)`: WAV via hound, FLAC via flacenc, MP3 via LAME (`mp3lame-encoder`, statically linked, LGPL), Ogg Vorbis via `vorbis_rs`, Ogg Opus via libopus in `opus.rs`; encoders in `encode.rs` stream in blocks), time formatting. No UI or device deps. |
 | `fastedit-dsp` | `crates/fastedit-dsp` | Effects. `Effect` / `Processor` traits in `lib.rs`, the registry and FastEdit's own effects in `effects.rs`, offline rendering in `render.rs`. |
 | `fastedit-dsp::fastplay` | `crates/fastedit-dsp/src/fastplay/` | Rust ports of **FastPlay**'s effects (the user's own player, source at `C:\stuff\fastplay`): `reverb.rs` (Simple FDN reverb), `efx.rs` (Advanced/EFX "Room Reverb"), `basic.rs` (echo, EQ, compressor, Auto Gain, Reduce Vocals, stereo width), `dsp.rs` (shared helpers). |
 | `fastedit-engine` | `crates/fastedit-engine` | Playback via cpal. UI thread → audio callback over a wait-free `rtrb` queue (`Cmd`); the callback never locks or allocates; retired objects come back through a garbage queue. `examples/play.rs` plays a file on the real device. |
@@ -265,6 +265,35 @@ checked).
 - Effect ids are stable (they key the menu layout and remembered values).
   New effects must also be added to `app/src/effects_menu.rs`; its tests fail
   if an effect is missing or a menu mnemonic repeats.
+
+## Opus (`fastedit-core/src/opus.rs`)
+
+- libopus 1.5 from `opusic-sys` (bundled source, CMake, static everywhere;
+  `audiopus_sys` was tried first but its old libopus CMakeLists needs
+  CMake < 4). Symphonia reads Ogg and Matroska Opus streams but has no
+  decoder, so `OpusDecoder` is a Symphonia `Decoder` registered with the
+  default ones in `io::codecs()`: mono/stereo, multistream (mapping family
+  1, Vorbis order to WAV order via `vorbis_channel_source`), OpusHead
+  output gain.
+- **Gapless is ours, not Symphonia's:** its Ogg reader trims by granule
+  positions only and ignored both ends here, so the decoder drops the
+  OpusHead pre-skip and `load_with` crops Ogg Opus to the last page's
+  granule minus pre-skip (`ogg_opus_length`, scanning the last 128 KiB).
+  Matroska/WebM keep their last-frame padding (Symphonia ignores
+  DiscardPadding): about 13 ms of silence at the end.
+- Saving: `SaveFormat::Opus { kbps }` (64/96/128/192 offered; per stereo
+  pair above two channels), `.opus`. `write_opus`: 20 ms frames,
+  constrained VBR, rates libopus doesn't take resampled to 48 kHz on the
+  fly (`resample.rs`, the 64-tap Kaiser streaming resampler copied from
+  `fastedit-record`'s macOS backend); more than two channels through
+  libopus' surround encoder (family 1); pre-skip from
+  `OPUS_GET_LOOKAHEAD`; the last packet's granule = pre-skip + exact
+  length, so files reopen at the original length (tested). Pages via the
+  `ogg` crate. No loop points in Opus files.
+- Checked for real (`examples/load_check.rs`): ffmpeg-made .opus /
+  44.1 kHz .ogg open at exactly their length; .webm/.mka open (13 ms long);
+  real files (voice clips, music, a 51-minute recording) match ffprobe's
+  duration less the pre-skip.
 
 ## Long jobs: progress, pause, cancel
 
@@ -846,4 +875,4 @@ the logic tests; never run against a server.
 Checking the Linux app with Orca and the macOS app with VoiceOver; Linux
 Text to Speech voices; GPU waveform view for sighted collaborators;
 system clipboard; FastPlay convolution
-and 3D audio (HRTF) ports; noise reduction; recording on macOS/Linux checked on real machines; Opus saving; a stable (tagged) release for the updater's Stable channel.
+and 3D audio (HRTF) ports; noise reduction; recording on macOS/Linux checked on real machines; a stable (tagged) release for the updater's Stable channel.

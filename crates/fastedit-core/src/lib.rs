@@ -7,7 +7,9 @@ pub mod document;
 mod encode;
 pub mod io;
 pub mod loops;
+mod opus;
 pub mod progress;
+mod resample;
 pub mod storage;
 pub mod time;
 

@@ -139,11 +139,12 @@ Pan, Stereo Width, Channel Mixer, Swap, Mix to Mono · Invert, Reverse.
 ## Not done yet
 
 - Waveform display for sighted collaborators (GPU drawing planned here)
-- Effects run on the UI thread with a busy cursor; move to a worker with a progress dialog
-- Pitch/time stretch, resample, noise reduction, spectral tools, more GoldWave/FastPlay-style effects
-- Effect presets; configurable play-button modes and scan speed; options dialog
-- System clipboard, multiple documents, recording, FLAC/MP3/Opus export
-- Checking that the per-OS backends actually work on macOS and Linux
+- Noise reduction and spectral tools; FastPlay's convolution and 3D audio (HRTF) ports
+- System clipboard
+- Text to Speech voices on Linux
+- Checking the macOS app with VoiceOver and the Linux app with Orca, and
+  recording and Audio Unit plugins on real Macs and Linux machines
+- A stable (tagged) release for the updater's Stable channel
 
 ## License
 
@@ -159,4 +160,5 @@ It builds on third-party code under its own licences:
   Apache-2.0.
 - **wxWidgets** (via wxDragon): wxWindows Library Licence. **Prism** (via
   prismer), **cpal**, **Symphonia**, **flacenc**, **vorbis_rs** (libvorbis,
-  libogg: BSD) and the other Rust crates: see each crate's licence.
+  libogg: BSD), **libopus** (via opusic-sys: BSD) and the other Rust crates:
+  see each crate's licence.

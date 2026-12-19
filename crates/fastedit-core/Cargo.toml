@@ -15,6 +15,11 @@ symphonia = { version = "0.5", features = ["all"] }
 flacenc = { version = "0.5.1", default-features = false }
 mp3lame-encoder = "0.3"
 vorbis_rs = { version = "0.5.6", default-features = false }
+# Opus (opus.rs): libopus 1.5 (opusic-sys, bundled source built with CMake,
+# statically) for decoding (Symphonia has no Opus decoder) and encoding. Ogg pages for
+# saving come from the pure-Rust ogg crate.
+opusic-sys = "0.7"
+ogg = "0.9"
 # The optional disk cache for sample blocks (storage.rs): read-only mappings
 # of the cache files, so the OS can page them out.
 memmap2 = "0.9"
